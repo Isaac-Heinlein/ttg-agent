@@ -1150,7 +1150,7 @@ def test_settings_persisted_without_api_key_and_confirm_true(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """运行后 setting 写入 6 个非敏感项，confirm=true，数据库/输出不含 API_KEY。"""
+    """运行后 setting 写入 7 个非敏感项，confirm=true，数据库/输出不含 API_KEY。"""
     config = make_config(tmp_path, mode="workspace", thinking="low")
     install_config(monkeypatch, config)
     install_model(monkeypatch, FakeModel([text_script("回答。")]))
@@ -1169,6 +1169,7 @@ def test_settings_persisted_without_api_key_and_confirm_true(
         "mode": "workspace",
         "confirm": "true",
         "thinking": "low",
+        "max_turns": "8",
     }
     raw = db_file.read_bytes()
     assert TEST_API_KEY.encode("utf-8") not in raw
@@ -1201,6 +1202,7 @@ def test_settings_reflect_yes_and_mode_thinking_overrides(
         "mode": "read-only",
         "confirm": "false",
         "thinking": "max",
+        "max_turns": "8",
     }
     assert TEST_API_KEY.encode("utf-8") not in db_file.read_bytes()
     assert TEST_API_KEY not in captured.out + captured.err

@@ -16,6 +16,7 @@ DEFAULT_MODE = "workspace"
 DEFAULT_WORKSPACE = "workspace"
 DEFAULT_SHELL_TIMEOUT = 10.0
 MAX_SHELL_TIMEOUT = 60.0
+DEFAULT_MAX_TURNS = 8
 DEFAULT_ENV_FILE = Path(".env")
 
 _KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -36,6 +37,7 @@ class Config:
     mode: str = DEFAULT_MODE
     workspace: Path = Path(DEFAULT_WORKSPACE)
     shell_timeout: float = DEFAULT_SHELL_TIMEOUT
+    max_turns: int = DEFAULT_MAX_TURNS
 
 
 def _parse_value(raw_value: str) -> str:
@@ -81,8 +83,9 @@ def load_config(
     """读取配置：环境变量优先于 .env，thinking/mode 参数优先于两者。
 
     缺少 MODEL / BASE_URL / API_KEY 时返回空字符串，由 Agent.run 统一报
-    config_error；非法的 THINKING / MODE / SHELL_TIMEOUT 取值抛出 ConfigError。
-    SHELL_TIMEOUT 默认 10 秒，超过 60 秒时封顶为 60 秒。
+    config_error；非法的 THINKING / MODE / SHELL_TIMEOUT / MAX_TURNS 取值抛出
+    ConfigError。SHELL_TIMEOUT 默认 10 秒，超过 60 秒时封顶为 60 秒；
+    MAX_TURNS 默认 8，必须是非负整数（0 表示不给模型任何工具）。
     """
     env = os.environ if environ is None else environ
     file_values: dict[str, str] = {}
@@ -136,6 +139,19 @@ def load_config(
             )
         shell_timeout = min(parsed_shell_timeout, MAX_SHELL_TIMEOUT)
 
+    raw_max_turns = (raw("MAX_TURNS", "") or "").strip()
+    max_turns = DEFAULT_MAX_TURNS
+    if raw_max_turns:
+        try:
+            parsed_max_turns = int(raw_max_turns)
+        except ValueError as exc:
+            raise ConfigError(
+                f"MAX_TURNS 取值无效：{raw_max_turns!r}（应为非负整数）"
+            ) from exc
+        if parsed_max_turns < 0:
+            raise ConfigError(f"MAX_TURNS 取值无效：{raw_max_turns!r}（应为非负整数）")
+        max_turns = parsed_max_turns
+
     return Config(
         model=raw("MODEL").strip(),
         base_url=raw("BASE_URL").strip(),
@@ -144,4 +160,5 @@ def load_config(
         mode=selected_mode,
         workspace=workspace,
         shell_timeout=shell_timeout,
+        max_turns=max_turns,
     )

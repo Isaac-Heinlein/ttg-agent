@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent.config import (
+    DEFAULT_MAX_TURNS,
     DEFAULT_MODE,
     DEFAULT_SHELL_TIMEOUT,
     DEFAULT_THINKING,
@@ -346,3 +347,64 @@ def test_invalid_mode_argument_raises_config_error(bad_mode: str) -> None:
     """参数 mode 非法时抛 ConfigError。"""
     with pytest.raises(ConfigError, match="MODE"):
         load_config(None, environ={}, mode=bad_mode)
+
+
+def test_max_turns_default_and_dataclass_default() -> None:
+    """MAX_TURNS 默认 8；未配置或留空时使用默认值。"""
+    config = Config(
+        model="fake-model",
+        base_url="https://example.test",
+        api_key="test-key",
+    )
+    assert config.max_turns == 8 == DEFAULT_MAX_TURNS
+    assert load_config(None, environ={}).max_turns == 8
+
+
+@pytest.mark.parametrize(
+    ("source", "raw", "expected"),
+    [
+        ("env", "0", 0),
+        ("env", "1", 1),
+        ("env", " 12 ", 12),
+        ("file", "3", 3),
+        ("file", "0", 0),
+    ],
+)
+def test_max_turns_parsed_from_env_and_file(
+    tmp_path: Path,
+    source: str,
+    raw: str,
+    expected: int,
+) -> None:
+    """MAX_TURNS 支持 .env 与环境变量，0 与非负整数均合法。"""
+    if source == "env":
+        config = load_config(None, environ={"MAX_TURNS": raw})
+    else:
+        env_file = write_env_file(tmp_path, f"MAX_TURNS={raw}\n")
+        config = load_config(env_file, environ={})
+    assert config.max_turns == expected
+
+
+def test_max_turns_environment_overrides_file(tmp_path: Path) -> None:
+    """环境变量 MAX_TURNS 优先于 .env。"""
+    env_file = write_env_file(tmp_path, "MAX_TURNS=3\n")
+    assert load_config(env_file, environ={"MAX_TURNS": "5"}).max_turns == 5
+
+
+@pytest.mark.parametrize("raw", ["-1", "-8", "abc", "1.5", "8s", "0x10"])
+def test_invalid_max_turns_raises_config_error_without_leaking_secret(
+    raw: str,
+) -> None:
+    """非整数或负数 MAX_TURNS 抛 ConfigError，且错误信息不包含 API_KEY。"""
+    environ = {
+        "MODEL": "fake-model",
+        "BASE_URL": "https://example.test",
+        "API_KEY": SECRET,
+        "MAX_TURNS": raw,
+    }
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(None, environ=environ)
+    message = str(excinfo.value)
+    assert "MAX_TURNS" in message
+    assert raw in message
+    assert SECRET not in message

@@ -21,16 +21,30 @@ def make_usage(prompt_tokens: int = 10, completion_tokens: int = 5) -> dict[str,
 class FakeModel:
     """按预设脚本回放响应的假模型，实现与 ModelAdapter 相同的 stream 接口。"""
 
-    def __init__(self, script: list[list[StreamItem]]) -> None:
-        """保存响应脚本，并初始化请求记录列表。"""
+    def __init__(
+        self,
+        script: list[list[StreamItem]],
+        *,
+        complete_script: list[str] | None = None,
+    ) -> None:
+        """保存流式响应脚本与可选的 complete 摘要脚本，并初始化请求记录。"""
         self.script = script
         self.calls: list[list[dict[str, Any]]] = []
         self.tool_schemas: list[list[dict[str, Any]]] = []
+        self.complete_script: list[str] = list(complete_script or [])
+        self.complete_calls: list[list[dict[str, Any]]] = []
         self.thinking = "high"
 
     def set_thinking(self, level: str) -> None:
         """切换假模型的思考档位，供 /thinking 与 Agent.set_thinking 测试使用。"""
         self.thinking = level
+
+    async def complete(self, messages: list[dict[str, Any]]) -> str:
+        """非流式摘要接口：记录请求并依次返回另一个脚本里的摘要文本。"""
+        self.complete_calls.append(deepcopy(messages))
+        if not self.complete_script:
+            raise AssertionError("FakeModel complete 脚本已耗尽，没有下一条摘要")
+        return self.complete_script.pop(0)
 
     async def stream(
         self,

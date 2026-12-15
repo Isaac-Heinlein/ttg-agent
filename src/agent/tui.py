@@ -1,4 +1,4 @@
-"""rich 终端界面（P2b）：启动画面、状态栏、流式回答、工具调用块与斜杠命令。
+"""rich 终端界面（P2b/P3）：启动画面、状态栏、流式回答、工具块、斜杠命令与取消。
 
 界面只消费 ``Agent.run`` 产出的事件流，不直接调用模型或统计 token：
 状态栏中的轮次取自事件 ``turn``，``thinking``（``phase=end``）的用量显示为
@@ -6,8 +6,9 @@
 ``rich.live.Live`` 托管并约每秒刷新 8 次；回答结束或出现工具调用时停止
 Live，用 ``rich.markdown.Markdown`` 把整段回答定稿一次；历史内容只在 Live
 之外打印，不重绘。写工具执行前通过 :meth:`TUI.ask_confirm` 请求确认，默认
-拒绝；Ctrl+C 在空闲时退出、确认时拒绝、任务运行中中断当前任务并回到输入
-循环（P2b 不调用 ``Agent.cancel``，P3 再接）。
+拒绝。Ctrl+C 在空闲时退出、确认时拒绝、任务运行中调用 ``Agent.cancel()``，
+由内核在等待点产出 ``done(cancelled)``，打印“已中断当前任务。”后回到输入
+循环；``/compact`` 调用 ``Agent.compact`` 把较早历史压缩为摘要。
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from rich.text import Text
 from agent.config import Config
 from agent.events import Event
 from agent.loop import Agent
+from agent.model import ModelError
 from agent.registry import ToolSpec
 from agent.storage import SQLiteStore
 
@@ -238,11 +240,11 @@ def _coerce_elapsed_ms(value: Any) -> int:
 
 
 class TUI:
-    """基于 rich 的终端交互界面：三段布局、流式渲染、工具块与斜杠命令。
+    """基于 rich 的终端交互界面：三段布局、流式渲染、工具块、斜杠命令与取消。
 
-    依赖全部由构造方注入：``agent`` 提供事件流与工具注册表，``store`` 用于
-    校验和恢复会话，``config`` 提供模型名与权限模式；``console`` 与
-    ``read_line`` 可注入以便测试。界面本身不调用模型统计 token，轮次与用量
+    依赖全部由构造方注入：``agent`` 提供事件流、工具注册表与取消/压缩接口，
+    ``store`` 用于校验和恢复会话，``config`` 提供模型名与权限模式；``console``
+    与 ``read_line`` 可注入以便测试。界面本身不调用模型统计 token，轮次与用量
     全部取自事件（``done.usage`` 只累加到本次会话累计，不推算分项）。
     输入读取直接同步调用 ``self._read_line``，这样 SIGINT
     处理函数与测试注入的输入脚本都能按预期工作。
@@ -271,7 +273,6 @@ class TUI:
         self._turn_tokens: int | None = None
         self._state = _TurnState()
         self._phase: _Phase = "idle"
-        self._active_task: asyncio.Task[Any] | None = None
         self._previous_sigint: Any = None
         self._sigint_installed = False
 
@@ -302,10 +303,10 @@ class TUI:
         传入的 ``session_id`` 非空但不存在时打印错误并返回 1；否则打印字符画、
         版本行与初始状态栏，恢复该会话已有的用户/助手消息，再循环读取输入。
         ``/exit``、``/quit``、输入结束或空闲时 Ctrl+C 返回 0；任务运行中按
-        Ctrl+C 会中断当前任务并回到输入循环（P2b 不调用 ``Agent.cancel``）。
+        Ctrl+C 调用 ``Agent.cancel()``，内核产出 ``done(cancelled)`` 后打印
+        中断提示并回到输入循环。
         """
         self._install_sigint()
-        self._active_task = asyncio.current_task()
         self._phase = "idle"
         try:
             restored = session_id if session_id else None
@@ -329,11 +330,10 @@ class TUI:
             try:
                 self._stop_live()
             finally:
-                self._active_task = None
                 self._restore_sigint()
 
     async def _input_loop(self) -> int:
-        """输入循环：空输入忽略，斜杠命令就地处理，其余文本作为任务运行。"""
+        """输入循环：空输入忽略，斜杠命令就地处理（含 /compact），其余作为任务运行。"""
         while True:
             self._phase = "idle"
             try:
@@ -345,14 +345,18 @@ class TUI:
             if not stripped:
                 continue
             if stripped.startswith("/"):
-                exit_code = self._handle_command(stripped)
+                exit_code = await self._handle_command(stripped)
                 if exit_code is not None:
                     return exit_code
                 continue
             await self._run_task(stripped)
 
     async def _run_task(self, prompt: str) -> None:
-        """运行一次任务：消费事件流并渲染；被中断时停止 Live 并回到输入循环。"""
+        """运行一次任务：消费事件流并渲染；取消由内核产出 ``done(cancelled)``。
+
+        正常路径下 Ctrl+C 只调用 ``Agent.cancel()``；这里的 KeyboardInterrupt 与
+        ``asyncio.CancelledError`` 分支是外部中断的兜底，不作为正常取消路径。
+        """
         self._phase = "running"
         self._stop_live()
         self._state = _TurnState()
@@ -368,7 +372,7 @@ class TUI:
             await self._close_stream(agen)
             self._abort_turn()
         except asyncio.CancelledError:
-            # 运行中 Ctrl+C：SIGINT 处理函数取消当前任务；恢复后继续输入循环。
+            # 兜底：外部 task.cancel() 等取消（非 SIGINT 正常路径）时恢复输入循环。
             self._phase = "idle"
             self._stop_live()
             await self._close_stream(agen)
@@ -392,7 +396,7 @@ class TUI:
             await aclose()
 
     async def _drain_pending_cancel(self) -> None:
-        """消化任务收尾阶段到达的取消请求，避免泄漏到下一次任务或退出时。"""
+        """消化兜底路径中任务收尾阶段到达的取消请求，避免泄漏到下一次任务或退出时。"""
         task = asyncio.current_task()
         if task is None or task.cancelling() == 0:
             return
@@ -402,7 +406,7 @@ class TUI:
             task.uncancel()
 
     def _abort_turn(self) -> None:
-        """任务被中断后的复位：清空缓冲与待配对调用，打印中断提示与状态栏。"""
+        """兜底中断后的复位：清空缓冲与待配对调用，打印中断提示与状态栏。"""
         state = self._state
         state.reasoning = ""
         state.answer = ""
@@ -414,8 +418,8 @@ class TUI:
         self._print("已中断当前任务。")
         self._print_status()
 
-    def _handle_command(self, line: str) -> int | None:
-        """处理斜杠命令；返回退出码表示退出，返回 None 表示继续输入循环。"""
+    async def _handle_command(self, line: str) -> int | None:
+        """处理斜杠命令（含异步的 /compact）；返回退出码表示退出，None 表示继续循环。"""
         parts = line.split(maxsplit=1)
         command = parts[0].lower()
         argument = parts[1].strip() if len(parts) > 1 else ""
@@ -428,11 +432,15 @@ class TUI:
         if command == "/thinking":
             self._handle_thinking_command(argument)
             return None
+        if command == "/compact":
+            await self._handle_compact_command()
+            return None
         if command == "/clear":
             self._handle_clear_command()
             return None
         self._print(
-            f"未识别的命令：{line}（可用：/tools、/thinking、/clear、/exit、/quit）"
+            f"未识别的命令：{line}"
+            "（可用：/tools、/thinking、/compact、/clear、/exit、/quit）"
         )
         return None
 
@@ -460,6 +468,22 @@ class TUI:
             "（新会话不带旧历史；数据库中的历史仍保留）。"
         )
         self._print_status()
+
+    async def _handle_compact_command(self) -> None:
+        """执行 ``/compact``：把较早历史压缩为摘要并保留最近一组，错误留在输入循环。"""
+        if self._session_id is None:
+            self._print("当前没有可压缩的会话。")
+            return
+        try:
+            summary, replaced = await self.agent.compact(self._session_id)
+        except ModelError as exc:
+            error_text = format_error_message(exc.code, exc.message)
+            self.console.print(Text(error_text, style="bold red"))
+            return
+        if replaced == 0:
+            self._print("无需压缩：没有更早的消息。")
+            return
+        self._print(f"已把 {replaced} 条消息压缩为 {len(summary)} 字摘要")
 
     def _handle_event(self, event: Event) -> None:
         """按事件类型分发渲染：思考/正文增量、工具调用、完成与错误。"""
@@ -537,7 +561,15 @@ class TUI:
             self.console.print(row)
 
     def _handle_done(self, data: dict[str, Any]) -> None:
-        """处理 done：定稿回答、把 done.usage 累加到会话累计、清空轮次并打印状态栏。"""
+        """处理 done：先按 reason 提示，再定稿、累加 token、清轮次并打印状态栏。"""
+        raw_reason = data.get("reason")
+        reason = raw_reason if isinstance(raw_reason, str) else ""
+        if reason == "cancelled":
+            self._stop_live()
+            self._print("已中断当前任务。")
+        elif reason and reason != "completed":
+            self._stop_live()
+            self._print(f"任务结束：{reason}。")
         self._finalize_content()
         total = usage_total_tokens(data.get("usage"))
         if total is not None:
@@ -663,9 +695,12 @@ class TUI:
         self.console.print(Text(f"错误：{message}", style="bold red"))
 
     def _handle_sigint(self, signum: int, frame: FrameType | None) -> None:
-        """SIGINT 处理：运行中取消当前任务，空闲或确认时抛 KeyboardInterrupt。"""
-        if self._phase == "running" and self._active_task is not None:
-            self._active_task.cancel()
+        """SIGINT 处理：运行中调用 ``Agent.cancel()`` 请求取消。
+
+        空闲或确认等待输入时抛出 KeyboardInterrupt，由对应调用方捕获处理。
+        """
+        if self._phase == "running":
+            self.agent.cancel()
             return
         raise KeyboardInterrupt
 

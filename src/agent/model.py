@@ -22,7 +22,10 @@ from openai import (
     BadRequestError,
     PermissionDeniedError,
 )
-from openai.types.chat import ChatCompletionChunk
+from openai.types.chat import (
+    ChatCompletionChunk,
+    ChatCompletionMessageParam,
+)
 from openai.types.chat.chat_completion_chunk import ChoiceDelta, ChoiceDeltaToolCall
 from openai.types.completion_usage import CompletionUsage
 
@@ -170,7 +173,7 @@ def _validate_thinking(level: str) -> str:
 
 
 class ModelAdapter:
-    """模型适配器：按配置发起流式请求并产出统一的 StreamItem。"""
+    """模型适配器：按配置发起流式/非流式请求，产出 StreamItem 或摘要文本。"""
 
     def __init__(self, config: Config, *, client: AsyncOpenAI | None = None) -> None:
         """保存配置与可选注入客户端；缺少必需配置或档位非法时立即报错。"""
@@ -265,22 +268,27 @@ class ModelAdapter:
                 AsyncStream[ChatCompletionChunk],
                 await client.chat.completions.create(**kwargs),
             )
-            async for chunk in stream:
-                for choice in chunk.choices:
-                    delta = choice.delta
-                    if choice.finish_reason:
-                        finish_reason = choice.finish_reason
-                    text = delta.content
-                    if text:
-                        yield StreamItem(kind="text", text=text)
-                    reasoning = _extract_reasoning(delta)
-                    if reasoning:
-                        yield StreamItem(kind="reasoning", text=reasoning)
-                    for part in delta.tool_calls or []:
-                        parts = tool_parts.setdefault(part.index, _ToolCallParts())
-                        parts.add(part)
-                if chunk.usage is not None:
-                    usage = _extract_usage(chunk.usage)
+            try:
+                async for chunk in stream:
+                    for choice in chunk.choices:
+                        delta = choice.delta
+                        if choice.finish_reason:
+                            finish_reason = choice.finish_reason
+                        text = delta.content
+                        if text:
+                            yield StreamItem(kind="text", text=text)
+                        reasoning = _extract_reasoning(delta)
+                        if reasoning:
+                            yield StreamItem(kind="reasoning", text=reasoning)
+                        for part in delta.tool_calls or []:
+                            parts = tool_parts.setdefault(part.index, _ToolCallParts())
+                            parts.add(part)
+                    if chunk.usage is not None:
+                        usage = _extract_usage(chunk.usage)
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    await close()
         except APIError as exc:
             raise self._map_api_error(exc) from exc
 
@@ -291,3 +299,23 @@ class ModelAdapter:
             usage=usage,
             finish_reason=finish_reason,
         )
+
+    async def complete(self, messages: list[dict[str, Any]]) -> str:
+        """非流式请求模型并返回助手文本（P3，供 /compact 生成摘要）。
+
+        只传 model 与 messages，不带 tools、stream、stream_options 与
+        reasoning_effort；沿用客户端配置的超时与自动重试。SDK 的 API 异常
+        按与 stream 相同的规则映射为 ModelError，并做密钥脱敏。
+        """
+        client = self._ensure_client()
+        try:
+            completion = await client.chat.completions.create(
+                model=self._config.model,
+                messages=cast(list[ChatCompletionMessageParam], messages),
+            )
+        except APIError as exc:
+            raise self._map_api_error(exc) from exc
+        if not completion.choices:
+            return ""
+        content = completion.choices[0].message.content
+        return "" if content is None else content

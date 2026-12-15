@@ -150,6 +150,7 @@ def _persist_settings(store: SQLiteStore, config: Config, *, confirm: bool) -> N
         "mode": config.mode,
         "confirm": "true" if confirm else "false",
         "thinking": config.thinking,
+        "max_turns": str(config.max_turns),
     }
     for key, value in settings.items():
         store.set_setting(key, value)

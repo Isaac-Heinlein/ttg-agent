@@ -149,6 +149,7 @@ def test_no_prompt_enters_tui_and_persists_settings(
         assert store.get_setting("mode") == "workspace"
         assert store.get_setting("confirm") == "true"
         assert store.get_setting("thinking") == "high"
+        assert store.get_setting("max_turns") == "8"
         assert store.get_setting("api_key") is None
     assert TEST_API_KEY not in db_file.read_text(encoding="utf-8", errors="ignore")
 

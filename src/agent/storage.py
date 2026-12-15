@@ -47,13 +47,18 @@ class Store(Protocol):
         """记录一次工具调用的轮次、调用参数与执行结果。"""
         ...
 
+    def replace_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        """用给定消息整体替换会话的消息序列（P3，供 /compact 使用）。"""
+        ...
+
 
 class MemoryStore:
     """进程内内存存储，不落盘；用于 P1 跑通循环与单元测试。
 
     三个字典都按 session_id 隔离：``conversations`` 记录会话的模型名，
     ``messages`` 按写入顺序保存 API 消息，``tool_logs`` 保存工具调用日志。
-    ``load_messages`` 与 ``append_message`` 都做深拷贝，避免外部修改污染存储。
+    ``load_messages``、``append_message`` 与 ``replace_messages`` 都做深拷贝，
+    避免外部修改污染存储。
     """
 
     def __init__(self) -> None:
@@ -89,6 +94,12 @@ class MemoryStore:
             result=deepcopy(result),
         )
         self.tool_logs.setdefault(session_id, []).append(entry)
+
+    def replace_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        """深拷贝后整体替换会话消息；未知会话不创建、不写消息、直接返回。"""
+        if session_id not in self.conversations:
+            return
+        self.messages[session_id] = deepcopy(messages)
 
 
 @dataclass
@@ -189,6 +200,41 @@ def _title_from_content(content: str) -> str:
     return single_line[:30]
 
 
+@dataclass(frozen=True)
+class _MessageFields:
+    """一条消息写入 message 表所需的列值（不含会话编号、seq 与时间戳）。"""
+
+    role: str
+    content: str
+    reasoning_content: str | None
+    tool_calls: str | None
+    tool_call_id: str | None
+
+
+def _message_fields(message: dict[str, Any]) -> _MessageFields:
+    """按 append_message 的规则把消息字典转换为 message 表列值。"""
+    role = str(message.get("role", ""))
+    raw_content = message.get("content")
+    content = "" if raw_content is None else str(raw_content)
+    raw_reasoning = message.get("reasoning_content")
+    reasoning_content = None if raw_reasoning is None else str(raw_reasoning)
+    raw_tool_calls = message.get("tool_calls")
+    tool_calls = (
+        None
+        if raw_tool_calls is None
+        else json.dumps(raw_tool_calls, ensure_ascii=False)
+    )
+    raw_tool_call_id = message.get("tool_call_id")
+    tool_call_id = None if raw_tool_call_id is None else str(raw_tool_call_id)
+    return _MessageFields(
+        role=role,
+        content=content,
+        reasoning_content=reasoning_content,
+        tool_calls=tool_calls,
+        tool_call_id=tool_call_id,
+    )
+
+
 def _conversation_from_row(row: sqlite3.Row) -> ConversationRow:
     """把 conversation 查询结果映射为 ConversationRow。"""
     return ConversationRow(
@@ -203,7 +249,8 @@ def _conversation_from_row(row: sqlite3.Row) -> ConversationRow:
 class SQLiteStore:
     """基于 SQLite 的持久化存储（P2a）：四张表，落盘到 data/agent.db。
 
-    实现 P1 的 Store 四个方法并额外提供会话/消息/工具日志查询与 setting 读写。
+    实现 Store 协议方法（P3 起含 replace_messages）并额外提供会话/消息/工具日志
+    查询与 setting 读写。
     时间统一存为带本地时区偏移的 ISO 8601 文本；创建时开启外键并自动建表。
     """
 
@@ -260,20 +307,7 @@ class SQLiteStore:
 
     def append_message(self, session_id: str, message: dict[str, Any]) -> None:
         """追加一条消息：分配下一个 seq、按需设置标题并更新会话 updated_at。"""
-        role = str(message.get("role", ""))
-        raw_content = message.get("content")
-        content = "" if raw_content is None else str(raw_content)
-        raw_reasoning = message.get("reasoning_content")
-        reasoning_content = None if raw_reasoning is None else str(raw_reasoning)
-        raw_tool_calls = message.get("tool_calls")
-        tool_calls = (
-            None
-            if raw_tool_calls is None
-            else json.dumps(raw_tool_calls, ensure_ascii=False)
-        )
-        raw_tool_call_id = message.get("tool_call_id")
-        tool_call_id = None if raw_tool_call_id is None else str(raw_tool_call_id)
-
+        fields = _message_fields(message)
         timestamp = _now_iso()
         with self._conn:
             conversation = self._conn.execute(
@@ -293,17 +327,17 @@ class SQLiteStore:
                 (
                     session_id,
                     next_seq,
-                    role,
-                    content,
-                    reasoning_content,
-                    tool_calls,
-                    tool_call_id,
+                    fields.role,
+                    fields.content,
+                    fields.reasoning_content,
+                    fields.tool_calls,
+                    fields.tool_call_id,
                     timestamp,
                 ),
             )
             new_title = current_title
-            if role == "user" and not current_title:
-                new_title = _title_from_content(content)
+            if fields.role == "user" and not current_title:
+                new_title = _title_from_content(fields.content)
             self._conn.execute(
                 "UPDATE conversation SET title = ?, updated_at = ? WHERE id = ?",
                 (new_title, timestamp, session_id),
@@ -330,6 +364,44 @@ class SQLiteStore:
                     result.elapsed_ms,
                     timestamp,
                 ),
+            )
+
+    def replace_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        """事务内整体替换会话消息：seq 从 1 重排并刷新 updated_at。
+
+        会话不存在时不创建、不写消息、不消费时钟，直接返回。替换只改 message 表
+        与 conversation.updated_at，不改标题、模型、创建时间，也不动 tool_call_log。
+        """
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT 1 FROM conversation WHERE id = ?", (session_id,)
+            ).fetchone()
+            if existing is None:
+                return
+            timestamp = _now_iso()
+            self._conn.execute(
+                "DELETE FROM message WHERE conversation_id = ?", (session_id,)
+            )
+            for seq, message in enumerate(messages, start=1):
+                fields = _message_fields(message)
+                self._conn.execute(
+                    "INSERT INTO message (conversation_id, seq, role, content, "
+                    "reasoning_content, tool_calls, tool_call_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        seq,
+                        fields.role,
+                        fields.content,
+                        fields.reasoning_content,
+                        fields.tool_calls,
+                        fields.tool_call_id,
+                        timestamp,
+                    ),
+                )
+            self._conn.execute(
+                "UPDATE conversation SET updated_at = ? WHERE id = ?",
+                (timestamp, session_id),
             )
 
     def list_conversations(self) -> list[ConversationRow]:

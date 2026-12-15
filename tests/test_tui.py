@@ -1,10 +1,11 @@
-"""P2b rich TUI 单测：字符画、状态栏、流式/Markdown 定稿、工具块、斜杠命令与确认。
+"""P2b/P3 rich TUI 单测：字符画、状态栏、流式/Markdown 定稿、工具块、斜杠命令与取消。
 
 全部测试使用假模型与注入的输入脚本；输出写入非终端 Console（固定宽度 100、
 关闭颜色），不依赖真实终端、不访问网络、不读取真实 ``.env``。运行中 Ctrl+C
-用调用已安装的 SIGINT 处理函数或直接取消 asyncio 任务来模拟，不向 pytest
-进程发送真实信号。Live 区域在非终端 Console 下不输出内容，因此流式状态
-语义用事件处理与纯格式函数单独断言，最终输出用 StringIO 断言。
+通过调用已安装的 SIGINT 处理函数（触发 ``agent.cancel()`` 与 ``done(cancelled)``）
+来模拟，外部取消才用 ``task.cancel()``，不向 pytest 进程发送真实信号。
+Live 区域在非终端 Console 下不输出内容，因此流式状态语义用事件处理与纯格式
+函数单独断言，最终输出用 StringIO 断言。
 """
 
 from __future__ import annotations
@@ -126,7 +127,7 @@ class ScriptedReader:
 
 
 class BlockingModel:
-    """一直挂起直到被取消的假模型，用于验证运行中 Ctrl+C 的取消与恢复。"""
+    """一直挂起直到被外部取消的假模型，用于验证兜底的 CancelledError 处理。"""
 
     def __init__(self) -> None:
         """初始化“已开始请求”事件、请求记录与思考档位。"""
@@ -166,7 +167,7 @@ class InterruptingModel:
 
 
 class SignallingModel:
-    """在流式响应中触发一次回调的假模型，用于模拟落在同步渲染阶段的 Ctrl+C。"""
+    """在流式响应中触发一次回调的假模型，用于模拟同步阶段的 SIGINT 或外部取消。"""
 
     def __init__(self) -> None:
         """初始化请求记录、思考档位与流式回调。"""
@@ -187,6 +188,30 @@ class SignallingModel:
         yield StreamItem(kind="end", usage=make_usage(1, 1), finish_reason="stop")
 
 
+class ControlledModel:
+    """先产出一段正文再等待测试放行的假模型，用于模拟运行中 SIGINT 与取消检查点。"""
+
+    def __init__(self) -> None:
+        """初始化请求记录、思考档位、已开始事件与放行事件。"""
+        self.calls: list[list[dict[str, Any]]] = []
+        self.thinking = "high"
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    async def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+    ) -> AsyncIterator[StreamItem]:
+        """先产出一段正文并通知测试，放行后再产出不应显示的后续内容。"""
+        self.calls.append(messages)
+        yield StreamItem(kind="text", text="半截回答")
+        self.started.set()
+        await self.resume.wait()
+        yield StreamItem(kind="text", text="不应显示")
+        yield StreamItem(kind="end", usage=make_usage(10, 5), finish_reason="stop")
+
+
 @dataclass
 class Harness:
     """一套 TUI 测试装配：界面、假模型、存储、输出缓冲、输入脚本与配置。"""
@@ -204,6 +229,7 @@ def harness(
     tmp_path: Path,
     *,
     scripts: list[list[StreamItem]] | None = None,
+    complete_script: list[str] | None = None,
     inputs: Sequence[str | BaseException] | None = None,
     model: Any = None,
     config: Config | None = None,
@@ -212,16 +238,21 @@ def harness(
 ) -> Iterator[Harness]:
     """装配一套测试环境（真实 Agent/Executor/SQLiteStore + 假模型/注入输入）。
 
-    退出时关闭 SQLite 连接；``model`` 与 ``scripts`` 二选一。
+    退出时关闭 SQLite 连接；``model`` 与 ``scripts``/``complete_script`` 二选一。
     """
     resolved_config = make_config(tmp_path) if config is None else config
     resolved_registry = discover_tools() if registry is None else registry
     if model is None:
-        resolved_model: Any = FakeModel([] if scripts is None else scripts)
+        resolved_model: Any = FakeModel(
+            [] if scripts is None else scripts,
+            complete_script=complete_script,
+        )
         # 与生产环境一致：模型适配层的思考档位来自配置。
         resolved_model.thinking = resolved_config.thinking
     else:
-        assert scripts is None, "model 与 scripts 不能同时传入"
+        assert scripts is None and complete_script is None, (
+            "model 与 scripts/complete_script 不能同时传入"
+        )
         resolved_model = model
     console, buffer = make_console(width)
     reader = ScriptedReader([] if inputs is None else inputs)
@@ -599,6 +630,78 @@ async def test_thinking_end_updates_turn_tokens_and_done_updates_total(
         assert "思考：推理" in out
         assert "正文" in out
         assert "累计 token 45" in out
+        assert "任务结束" not in out
+        assert "已中断当前任务" not in out
+
+
+async def test_done_cancelled_prints_interrupted_and_clears_turn(
+    tmp_path: Path,
+) -> None:
+    """done(reason=cancelled)：先打印“已中断当前任务。”，再定稿、累加 token、清轮次。"""
+    with harness(tmp_path) as h:
+        tui = h.tui
+        tui._handle_event(make_event("thinking", {"phase": "start"}, turn=2, seq=1))
+        tui._handle_event(make_event("message", {"delta": "半截回答"}, turn=2, seq=2))
+        assert tui._turn == 2
+        assert tui._state.live is not None
+        tui._handle_event(
+            make_event(
+                "done",
+                {"reason": "cancelled", "turns": 2, "usage": make_usage(10, 5)},
+                turn=2,
+                seq=3,
+            )
+        )
+        out = h.output.getvalue()
+        assert tui._turn == 0
+        assert tui._turn_tokens is None
+        assert tui._total_tokens == 15
+        assert tui._state.live is None
+        assert tui._state.pending_calls == {}
+    assert "已中断当前任务。" in out
+    assert "任务结束" not in out
+    assert (
+        out.index("已中断当前任务。")
+        < out.index("半截回答")
+        < out.index("累计 token 15")
+    )
+    after_message = out[out.index("已中断当前任务。") :]
+    assert "轮次 0" in after_message
+    assert "累计 token 15" in after_message
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["max_turns", "timeout", "loop_detected", "no_progress"],
+)
+async def test_done_non_completed_reason_prints_end_message(
+    tmp_path: Path, reason: str
+) -> None:
+    """非 completed 的结束原因打印“任务结束：<reason>。”并清轮次。"""
+    with harness(tmp_path) as h:
+        tui = h.tui
+        tui._handle_event(make_event("thinking", {"phase": "start"}, turn=3, seq=1))
+        tui._handle_event(make_event("message", {"delta": "部分回答"}, turn=3, seq=2))
+        tui._handle_event(
+            make_event(
+                "done",
+                {"reason": reason, "turns": 3, "usage": make_usage(20, 10)},
+                turn=3,
+                seq=3,
+            )
+        )
+        out = h.output.getvalue()
+        assert tui._turn == 0
+        assert tui._turn_tokens is None
+        assert tui._total_tokens == 30
+        assert tui._state.live is None
+    assert f"任务结束：{reason}。" in out
+    assert "已中断当前任务" not in out
+    assert (
+        out.index(f"任务结束：{reason}。")
+        < out.index("部分回答")
+        < out.index("累计 token 30")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +1072,177 @@ async def test_done_usage_accumulates_across_tasks_in_same_session(
     assert second_call[-1] == {"role": "user", "content": "第二问"}
 
 
+async def test_compact_command_summarizes_and_continues_session(
+    tmp_path: Path,
+) -> None:
+    """/compact：较早组压缩为 system 摘要、最近组保留；后续任务沿用压缩后的历史。"""
+    session_id = "compact123456"
+    summary_text = "较早对话的摘要"
+    seed_session(
+        tmp_path,
+        session_id,
+        [
+            {"role": "user", "content": "问题一"},
+            {"role": "assistant", "content": "回答一", "reasoning_content": "旧推理一"},
+            {"role": "user", "content": "问题二"},
+            {"role": "assistant", "content": "回答二"},
+            {"role": "user", "content": "最近问题"},
+            {"role": "assistant", "content": "最近回答"},
+        ],
+    )
+    scripts = [stream_script(texts=("继续回答。",), usage=make_usage(5, 5))]
+    with harness(
+        tmp_path,
+        scripts=scripts,
+        complete_script=[summary_text],
+        inputs=["/compact", "继续问", "/exit"],
+    ) as h:
+        code = await h.tui.run(session_id=session_id)
+        out = h.output.getvalue()
+        complete_calls = h.model.complete_calls
+        stream_calls = h.model.calls
+        stored = h.store.load_messages(session_id)
+        conversations = h.store.list_conversations()
+    assert code == 0
+    # 较早 4 条消息（问题一/回答一/问题二/回答二）压成 7 字摘要
+    assert "已把 4 条消息压缩为 7 字摘要" in out
+    assert out.index("已把 4 条消息压缩为 7 字摘要") < out.index("继续回答。")
+    assert "继续回答。" in out
+    assert "累计 token 10" in out
+    assert len(complete_calls) == 1
+    request = complete_calls[0]
+    assert [message["role"] for message in request] == ["system", "user"]
+    transcript = request[1]["content"]
+    for expected in ("问题一", "回答一", "问题二", "回答二"):
+        assert expected in transcript
+    assert "旧推理一" not in transcript
+    assert "最近问题" not in transcript
+    assert "最近回答" not in transcript
+    # DB：system 摘要 + 最近一组；后续任务追加到同一会话
+    assert stored == [
+        {"role": "system", "content": summary_text},
+        {"role": "user", "content": "最近问题"},
+        {"role": "assistant", "content": "最近回答"},
+        {"role": "user", "content": "继续问"},
+        {"role": "assistant", "content": "继续回答。"},
+    ]
+    assert len(stream_calls) == 1
+    assert [message["role"] for message in stream_calls[0]] == [
+        "system",
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert stream_calls[0][1] == {"role": "system", "content": summary_text}
+    assert stream_calls[0][2] == {"role": "user", "content": "最近问题"}
+    assert stream_calls[0][-1] == {"role": "user", "content": "继续问"}
+    assert len(conversations) == 1
+    assert conversations[0].id == session_id
+
+
+async def test_compact_with_single_group_reports_nothing_to_compress(
+    tmp_path: Path,
+) -> None:
+    """只有一组历史（一个用户轮次）时 /compact 提示无需压缩，且不改动存储。"""
+    scripts = [stream_script(texts=("唯一回答。",), usage=make_usage(5, 5))]
+    with harness(
+        tmp_path, scripts=scripts, inputs=["唯一问题", "/compact", "/exit"]
+    ) as h:
+        code = await h.tui.run()
+        out = h.output.getvalue()
+        stored = h.store.load_messages(h.store.list_conversations()[0].id)
+        complete_calls = h.model.complete_calls
+    assert code == 0
+    assert "无需压缩：没有更早的消息。" in out
+    assert complete_calls == []
+    assert stored == [
+        {"role": "user", "content": "唯一问题"},
+        {"role": "assistant", "content": "唯一回答。"},
+    ]
+    assert "累计 token 10" in out
+    assert "已退出" in out
+
+
+async def test_compact_without_current_session_reports_nothing_to_compress(
+    tmp_path: Path,
+) -> None:
+    """没有当前会话时 /compact 提示没有可压缩内容，不调用模型并继续输入循环。"""
+    with harness(tmp_path, inputs=["/compact", "/exit"]) as h:
+        code = await h.tui.run()
+        out = h.output.getvalue()
+        conversations = h.store.list_conversations()
+    assert code == 0
+    assert "当前没有可压缩的会话。" in out
+    assert "已退出" in out
+    assert conversations == []
+    assert h.model.complete_calls == []
+    assert h.model.calls == []
+
+
+async def test_compact_after_clear_reports_no_session(tmp_path: Path) -> None:
+    """/clear 丢弃当前会话后 /compact 提示没有可压缩内容，数据库旧历史仍保留。"""
+    scripts = [stream_script(texts=("回答。",), usage=make_usage(5, 5))]
+    with harness(
+        tmp_path,
+        scripts=scripts,
+        inputs=["问题", "/clear", "/compact", "/exit"],
+    ) as h:
+        code = await h.tui.run()
+        out = h.output.getvalue()
+        conversations = h.store.list_conversations()
+        complete_calls = h.model.complete_calls
+    assert code == 0
+    assert "已清除当前会话" in out
+    assert "当前没有可压缩的会话。" in out
+    assert out.index("已清除当前会话") < out.index("当前没有可压缩的会话。")
+    assert len(conversations) == 1
+    assert complete_calls == []
+    assert "已退出" in out
+
+
+@pytest.mark.parametrize(
+    ("complete_script", "expected_fragments"),
+    [
+        ([], ("生成摘要失败", "AssertionError")),
+        (["   "], ("空摘要",)),
+    ],
+    ids=["complete-exhausted", "empty-summary"],
+)
+async def test_compact_model_error_prints_red_error_and_keeps_loop(
+    tmp_path: Path,
+    complete_script: list[str],
+    expected_fragments: tuple[str, ...],
+) -> None:
+    """压缩失败（ModelError）：红色打印错误、存储不变，继续输入循环并可 /exit。"""
+    session_id = "compact-error1"
+    original_messages = [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+        {"role": "user", "content": "最近问题"},
+        {"role": "assistant", "content": "最近回答"},
+    ]
+    seed_session(tmp_path, session_id, original_messages)
+    with harness(
+        tmp_path,
+        scripts=[],
+        complete_script=complete_script,
+        inputs=["/compact", "/exit"],
+    ) as h:
+        code = await h.tui.run(session_id=session_id)
+        out = h.output.getvalue()
+        stored = h.store.load_messages(session_id)
+        complete_calls = h.model.complete_calls
+    assert code == 0
+    assert "错误（model_error）：" in out
+    for fragment in expected_fragments:
+        assert fragment in out
+    assert "已退出" in out
+    assert stored == original_messages
+    assert len(complete_calls) == 1
+    assert h.model.calls == []
+
+
 async def test_unknown_command_does_not_call_model(tmp_path: Path) -> None:
     """未知斜杠命令只打印未识别提示，不发给模型。"""
     with harness(tmp_path, inputs=["/unknown", "/", "/exit"]) as h:
@@ -978,6 +1252,8 @@ async def test_unknown_command_does_not_call_model(tmp_path: Path) -> None:
     assert h.model.calls == []
     assert out.count("未识别的命令") == 2
     assert "/unknown" in out
+    assert "/compact" in out
+    assert "可选" in out or "可用" in out
 
 
 async def test_empty_input_is_ignored(tmp_path: Path) -> None:
@@ -1314,29 +1590,77 @@ async def test_run_installs_and_restores_sigint_handler(tmp_path: Path) -> None:
     assert signal.getsignal(signal.SIGINT) == before
 
 
-async def test_running_sigint_stops_live_and_returns_to_loop(tmp_path: Path) -> None:
-    """运行中触发 SIGINT 处理函数：停止 Live、打印中断提示并回到输入循环。"""
-    model = BlockingModel()
+async def test_running_sigint_handler_calls_agent_cancel_and_ends_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行中 SIGINT：handler 调 agent.cancel()，内核产出 done(cancelled)。"""
+    model = ControlledModel()
+    cancel_calls: list[int] = []
     with harness(tmp_path, model=model, inputs=["跑个长任务", "/exit"]) as h:
+        original_cancel = h.tui.agent.cancel
+
+        def spy_cancel() -> None:
+            cancel_calls.append(1)
+            original_cancel()
+
+        monkeypatch.setattr(h.tui.agent, "cancel", spy_cancel)
         task = asyncio.create_task(h.tui.run())
         await asyncio.wait_for(model.started.wait(), timeout=5)
+        assert not task.done()
         installed = signal.getsignal(signal.SIGINT)
         assert callable(installed)
         assert installed == h.tui._handle_sigint
         installed(signal.SIGINT, None)
+        # handler 只调 agent.cancel()，不再 task.cancel()；任务继续运行到内核检查点
+        assert cancel_calls == [1]
+        assert not task.done()
+        assert task.cancelling() == 0
+        model.resume.set()
         code = await asyncio.wait_for(task, timeout=5)
+        out = h.output.getvalue()
+        live_after = h.tui._state.live
+        cancelling = task.cancelling()
+        stored = h.store.load_messages(h.store.list_conversations()[0].id)
+    assert code == 0
+    assert cancelling == 0
+    assert live_after is None
+    assert "已中断当前任务。" in out
+    assert "半截回答" in out
+    assert "不应显示" not in out
+    assert "任务结束" not in out
+    assert out.index("已中断当前任务。") < out.index("半截回答")
+    after_interrupt = out[out.index("已中断当前任务。") :]
+    assert after_interrupt.index("半截回答") < after_interrupt.index("累计 token 0")
+    assert "已退出" in out
+    assert h.reader.prompts == [INPUT_PROMPT, INPUT_PROMPT]
+    assert len(model.calls) == 1
+    # 未完成的助手消息不落库，已发送的用户消息仍保存
+    assert stored == [{"role": "user", "content": "跑个长任务"}]
+
+
+async def test_sigint_during_synchronous_stream_callback_yields_cancelled(
+    tmp_path: Path,
+) -> None:
+    """模型流同步回调中触发 SIGINT：检查点产出 done(cancelled)。"""
+    model = SignallingModel()
+    with harness(tmp_path, model=model, inputs=["任务", "/exit"]) as h:
+        model.on_stream = lambda: h.tui._handle_sigint(signal.SIGINT, None)
+        code = await h.tui.run()
         out = h.output.getvalue()
         live_after = h.tui._state.live
     assert code == 0
     assert live_after is None
-    assert "已中断当前任务" in out
+    assert "已中断当前任务。" in out
+    assert "完成了。" not in out
+    assert "任务结束" not in out
+    assert "累计 token 0" in out
     assert "已退出" in out
     assert h.reader.prompts == [INPUT_PROMPT, INPUT_PROMPT]
     assert len(model.calls) == 1
 
 
 async def test_external_task_cancel_returns_to_loop(tmp_path: Path) -> None:
-    """用 asyncio 任务 cancel 模拟运行中取消：同样停止 Live 并回到输入循环。"""
+    """兜底：外部 task.cancel() 取消运行中任务：停止 Live、打印中断提示并回循环。"""
     model = BlockingModel()
     with harness(tmp_path, model=model, inputs=["跑个长任务", "/exit"]) as h:
         task = asyncio.create_task(h.tui.run())
@@ -1347,13 +1671,13 @@ async def test_external_task_cancel_returns_to_loop(tmp_path: Path) -> None:
         live_after = h.tui._state.live
     assert code == 0
     assert live_after is None
-    assert "已中断当前任务" in out
+    assert "已中断当前任务。" in out
     assert "已退出" in out
     assert h.reader.prompts == [INPUT_PROMPT, INPUT_PROMPT]
 
 
 async def test_running_keyboard_interrupt_returns_to_loop(tmp_path: Path) -> None:
-    """运行中注入 KeyboardInterrupt：停止 Live、打印中断提示并回到输入循环。"""
+    """兜底：运行中注入 KeyboardInterrupt：停止 Live、打印中断提示并回循环。"""
     model = InterruptingModel()
     with harness(tmp_path, model=model, inputs=["跑个任务", "/exit"]) as h:
         code = await h.tui.run()
@@ -1361,26 +1685,31 @@ async def test_running_keyboard_interrupt_returns_to_loop(tmp_path: Path) -> Non
         live_after = h.tui._state.live
     assert code == 0
     assert live_after is None
-    assert "已中断当前任务" in out
+    assert "已中断当前任务。" in out
     assert "已退出" in out
     assert h.reader.prompts == [INPUT_PROMPT, INPUT_PROMPT]
     assert len(model.calls) == 1
 
 
-async def test_sigint_during_sync_rendering_is_drained_before_next_input(
+async def test_external_cancel_requested_during_sync_rendering_is_drained(
     tmp_path: Path,
 ) -> None:
-    """Ctrl+C 落在同步渲染阶段：取消请求在任务收尾时被消化，不泄漏到下一次输入。"""
+    """兜底：外部 task.cancel() 落在同步渲染阶段时，收尾排空取消请求不泄漏。"""
     model = SignallingModel()
     with harness(tmp_path, model=model, inputs=["任务", "/exit"]) as h:
-        model.on_stream = lambda: h.tui._handle_sigint(signal.SIGINT, None)
         task = asyncio.create_task(h.tui.run())
+
+        def cancel_task() -> None:
+            task.cancel()
+
+        model.on_stream = cancel_task
         code = await asyncio.wait_for(task, timeout=5)
         out = h.output.getvalue()
         cancelling = task.cancelling()
     assert code == 0
     assert cancelling == 0
     assert "完成了。" in out
+    assert "累计 token 2" in out
     assert "已中断当前任务" not in out
     assert "已退出" in out
     assert h.reader.prompts == [INPUT_PROMPT, INPUT_PROMPT]
