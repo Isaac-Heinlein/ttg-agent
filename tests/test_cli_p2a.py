@@ -632,8 +632,6 @@ def test_session_not_found_in_existing_database_does_not_create_or_write(
 @pytest.mark.parametrize(
     ("argv", "fragment"),
     [
-        ([], "任务文本"),
-        (["--session", "abc"], "需要同时提供任务文本"),
         (["--list", "--show", "abc"], "not allowed with argument"),
         (["--list", "任务"], "不能与"),
         (["--show", "abc", "任务"], "不能与"),
@@ -652,7 +650,7 @@ def test_invalid_argument_combinations_exit_two(
     argv: list[str],
     fragment: str,
 ) -> None:
-    """查询互斥/带任务参数、--session 缺任务文本、无任务文本均由 argparse 退出 2。"""
+    """查询互斥与带任务参数组合由 argparse 退出 2；无任务文本在 P2b 进入 TUI。"""
     monkeypatch.setattr(cli, "load_config", fail_load_config)
     monkeypatch.setattr(cli, "ModelAdapter", fail_model_adapter)
 

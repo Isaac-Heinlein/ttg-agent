@@ -1,8 +1,9 @@
-"""命令行入口：P1 单次任务与 P2a 会话/权限命令。
+"""命令行入口：P2a 单次任务/会话命令与 P2b 交互式 TUI。
 
 用法：
     uv run python -m agent "任务" [--thinking low|high|max] [--mode ...] [--yes]
     uv run python -m agent --session <id> "任务"
+    uv run python -m agent [--session <id>]
     uv run python -m agent --list
     uv run python -m agent --show <id>
 """
@@ -35,18 +36,23 @@ from agent.storage import (
     SQLiteStore,
     ToolLogRow,
 )
+from agent.tui import TUI
 
 THINKING_CHOICES: tuple[str, ...] = ("low", "high", "max")
 ConfirmCallback = Callable[[ToolSpec, dict[str, Any]], Awaitable[bool] | bool]
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造命令行参数解析器（P2a：单次任务、会话查询与权限选项）。"""
+    """构造命令行参数解析器（单次任务、交互式 TUI、会话查询与权限选项）。"""
     parser = argparse.ArgumentParser(
         prog="python -m agent",
-        description="运行一次通用智能体任务，或查询历史会话（P2a 阶段）。",
+        description="运行单次任务、进入交互式 TUI，或查询历史会话。",
     )
-    parser.add_argument("prompt", nargs="?", help="要交给智能体完成的任务文本")
+    parser.add_argument(
+        "prompt",
+        nargs="?",
+        help="要交给智能体完成的任务文本；省略时进入交互式 TUI",
+    )
     parser.add_argument(
         "--thinking",
         choices=THINKING_CHOICES,
@@ -81,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--session",
         metavar="ID",
         default=None,
-        help="在已有会话上继续运行任务（P2a 需同时提供任务文本）",
+        help="恢复已有会话：带任务时单次续跑，不带任务时进入交互式 TUI",
     )
     return parser
 
@@ -147,6 +153,17 @@ def _persist_settings(store: SQLiteStore, config: Config, *, confirm: bool) -> N
     }
     for key, value in settings.items():
         store.set_setting(key, value)
+
+
+def _warn_full_mode(config: Config) -> None:
+    """权限模式为 full 时向标准错误打印启动警告。"""
+    if config.mode == "full":
+        print(
+            "[警告] 权限模式 full：已取消工作区路径与 Shell 白名单限制，"
+            "模型可访问本机任意路径，请谨慎使用。",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 async def _consume(
@@ -278,13 +295,7 @@ async def _run_task(
     yes: bool,
 ) -> int:
     """组装 P2a 组件并运行一次任务（SQLite 落盘、权限与确认）。"""
-    if config.mode == "full":
-        print(
-            "[警告] 权限模式 full：已取消工作区路径与 Shell 白名单限制，"
-            "模型可访问本机任意路径，请谨慎使用。",
-            file=sys.stderr,
-            flush=True,
-        )
+    _warn_full_mode(config)
     registry = discover_tools()
     confirm: ConfirmCallback = _allow_all if yes else _stdin_confirm
     executor = Executor(
@@ -310,6 +321,55 @@ async def _run_task(
             config=config,
         )
         return await _consume(agent, prompt, session_id=session_id)
+
+
+async def _run_interactive(
+    config: Config,
+    *,
+    session_id: str | None,
+    yes: bool,
+) -> int:
+    """组装组件并进入 P2b 交互式 TUI；会话不存在时报错退出且不建库。"""
+    _warn_full_mode(config)
+    db_path = Path(DEFAULT_DB_PATH)
+    if session_id is not None:
+        if not db_path.exists():
+            return _print_cli_error(f"会话不存在：{session_id}")
+        with SQLiteStore(db_path) as probe:
+            if probe.get_conversation(session_id) is None:
+                return _print_cli_error(f"会话不存在：{session_id}")
+    registry = discover_tools()
+    holder: dict[str, TUI] = {}
+
+    async def _confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
+        """把执行器的写前确认委托给当前 TUI；TUI 未就绪时默认拒绝。"""
+        tui = holder.get("tui")
+        if tui is None:
+            return False
+        return await tui.ask_confirm(spec, args)
+
+    confirm: ConfirmCallback = _allow_all if yes else _confirm
+    executor = Executor(
+        registry,
+        workspace=config.workspace,
+        confirm=confirm,
+        demo_db=Path.cwd() / "data" / "demo.db",
+        timeout_overrides={"shell": config.shell_timeout},
+    )
+    model = ModelAdapter(config)
+    with SQLiteStore(db_path) as store:
+        config.workspace.mkdir(parents=True, exist_ok=True)
+        _persist_settings(store, config, confirm=not yes)
+        agent = Agent(
+            model=model,
+            registry=registry,
+            executor=executor,
+            store=store,
+            config=config,
+        )
+        tui = TUI(agent, store=store, config=config)
+        holder["tui"] = tui
+        return await tui.run(session_id)
 
 
 def _print_conversations(rows: list[ConversationRow]) -> None:
@@ -425,21 +485,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         assert args.show is not None
         return _handle_show(args.show)
 
-    if args.prompt is None:
-        if args.session is not None:
-            parser.error(
-                "--session 在 P2a 需要同时提供任务文本；交互式恢复将在 P2b 提供"
-            )
-        parser.error(
-            "P2a 需要提供任务文本，或使用 --list / --show；交互式 TUI 将在 P2b 提供"
-        )
-
     try:
         config = load_config(thinking=args.thinking, mode=args.mode)
     except ConfigError as exc:
         _print_error("config_error", str(exc))
         return 1
     try:
+        if args.prompt is None:
+            return asyncio.run(
+                _run_interactive(config, session_id=args.session, yes=args.yes)
+            )
         return asyncio.run(
             _run_task(args.prompt, config, session_id=args.session, yes=args.yes)
         )

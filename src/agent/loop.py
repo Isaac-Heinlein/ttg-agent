@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
-from agent.config import Config
+from agent.config import THINKING_LEVELS, Config
 from agent.events import Event
 from agent.executor import Executor
 from agent.model import ModelError, StreamItem, ToolCall
@@ -67,6 +67,32 @@ class Agent:
         self.store = store
         self.config = config
         self._seq = 0
+        self._thinking_override: str | None = None
+
+    @property
+    def thinking(self) -> str:
+        """当前思考档位：命令切换值优先，其次模型适配层，最后取配置值。"""
+        if self._thinking_override is not None:
+            return self._thinking_override
+        model_level = getattr(self.model, "thinking", None)
+        if isinstance(model_level, str):
+            return model_level
+        return self.config.thinking
+
+    def set_thinking(self, level: str) -> None:
+        """切换后续模型请求的思考档位；非法档位抛出 ValueError。
+
+        真实模型适配层实现了 ``set_thinking`` 时直接切换；假模型没有该方法时，
+        只记录 Agent 内的覆盖值，供界面显示与测试断言使用。
+        """
+        selected = level.strip()
+        if selected not in THINKING_LEVELS:
+            allowed = "/".join(THINKING_LEVELS)
+            raise ValueError(f"思考档位无效：{level!r}（可选：{allowed}）")
+        setter = getattr(self.model, "set_thinking", None)
+        if callable(setter):
+            setter(selected)
+        self._thinking_override = selected
 
     def _missing_config(self) -> list[str]:
         """返回缺失的必需配置名（MODEL / BASE_URL / API_KEY），不包含任何配置值。"""

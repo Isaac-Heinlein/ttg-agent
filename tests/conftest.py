@@ -26,6 +26,11 @@ class FakeModel:
         self.script = script
         self.calls: list[list[dict[str, Any]]] = []
         self.tool_schemas: list[list[dict[str, Any]]] = []
+        self.thinking = "high"
+
+    def set_thinking(self, level: str) -> None:
+        """切换假模型的思考档位，供 /thinking 与 Agent.set_thinking 测试使用。"""
+        self.thinking = level
 
     async def stream(
         self,

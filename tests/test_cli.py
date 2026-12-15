@@ -392,30 +392,6 @@ def test_unexpected_model_exception_returns_internal_error(
     assert "最终回答：" not in captured.out
 
 
-def test_missing_prompt_exits_with_argparse_error(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """既无任务文本也无 --list/--show 时 argparse 报参数错误（P2a 退出码 2）。"""
-
-    def fail_load_config(
-        *, thinking: str | None = None, mode: str | None = None
-    ) -> Config:
-        raise AssertionError("参数解析失败时不应读取配置")
-
-    monkeypatch.setattr(cli, "load_config", fail_load_config)
-
-    with pytest.raises(SystemExit) as excinfo:
-        cli.main([])
-
-    captured = capsys.readouterr()
-    assert excinfo.value.code == 2
-    assert "usage:" in captured.err
-    assert "任务文本" in captured.err
-    assert "P2b" in captured.err
-    assert captured.out == ""
-
-
 def test_invalid_thinking_choice_is_rejected_by_argparse(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
