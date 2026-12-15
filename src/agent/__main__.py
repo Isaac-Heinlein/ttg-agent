@@ -1,6 +1,10 @@
-"""单次任务命令行入口（P1）。
+"""命令行入口：P1 单次任务与 P2a 会话/权限命令。
 
-用法：`uv run python -m agent "任务" [--thinking low|high|max]`。
+用法：
+    uv run python -m agent "任务" [--thinking low|high|max] [--mode ...] [--yes]
+    uv run python -m agent --session <id> "任务"
+    uv run python -m agent --list
+    uv run python -m agent --show <id>
 """
 
 from __future__ import annotations
@@ -8,34 +12,89 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Any
 
-from agent.config import Config, ConfigError, load_config
+from agent.config import (
+    MODE_VALUES,
+    Config,
+    ConfigError,
+    load_config,
+)
 from agent.executor import Executor
 from agent.loop import Agent
 from agent.model import ModelAdapter, ModelError
-from agent.registry import discover_tools
-from agent.storage import MemoryStore
+from agent.registry import ToolSpec, discover_tools
+from agent.storage import (
+    DEFAULT_DB_PATH,
+    ConversationRow,
+    MessageRow,
+    SQLiteStore,
+    ToolLogRow,
+)
 
 THINKING_CHOICES: tuple[str, ...] = ("low", "high", "max")
+ConfirmCallback = Callable[[ToolSpec, dict[str, Any]], Awaitable[bool] | bool]
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造 P1 单次任务命令行的参数解析器。"""
+    """构造命令行参数解析器（P2a：单次任务、会话查询与权限选项）。"""
     parser = argparse.ArgumentParser(
         prog="python -m agent",
-        description="运行一次通用智能体任务并打印事件流与最终回答。",
+        description="运行一次通用智能体任务，或查询历史会话（P2a 阶段）。",
     )
-    parser.add_argument("prompt", help="要交给智能体完成的任务文本")
+    parser.add_argument("prompt", nargs="?", help="要交给智能体完成的任务文本")
     parser.add_argument(
         "--thinking",
         choices=THINKING_CHOICES,
         default=None,
         help="覆盖 .env 中的 THINKING 思考档位",
     )
+    parser.add_argument(
+        "--mode",
+        choices=MODE_VALUES,
+        default=None,
+        help="覆盖 .env 中的 MODE 权限模式",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="跳过写前确认（仅建议测试/实验使用）",
+    )
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument(
+        "--list",
+        dest="list_sessions",
+        action="store_true",
+        help="列出历史会话后退出（不需要 API_KEY）",
+    )
+    query.add_argument(
+        "--show",
+        metavar="ID",
+        default=None,
+        help="打印指定会话的消息与工具调用记录后退出（不需要 API_KEY）",
+    )
+    parser.add_argument(
+        "--session",
+        metavar="ID",
+        default=None,
+        help="在已有会话上继续运行任务（P2a 需同时提供任务文本）",
+    )
     return parser
+
+
+def _print_error(code: str, message: str) -> None:
+    """把错误事件打印到标准错误，便于脚本区分正常输出与失败信息。"""
+    print(f"\n[错误] code={code}：{message}", file=sys.stderr, flush=True)
+
+
+def _print_cli_error(message: str) -> int:
+    """打印查询类命令的错误并返回失败退出码 1。"""
+    print(f"错误：{message}", file=sys.stderr, flush=True)
+    return 1
 
 
 def _close_streams(*, reasoning_open: bool, message_open: bool) -> tuple[bool, bool]:
@@ -59,22 +118,57 @@ def _format_usage(usage: Any) -> str:
     return f"prompt={prompt} completion={completion} total={total}"
 
 
-def _print_error(code: str, message: str) -> None:
-    """把错误事件打印到标准错误，便于脚本区分正常输出与失败信息。"""
-    print(f"\n[错误] code={code}：{message}", file=sys.stderr, flush=True)
+async def _allow_all(spec: ToolSpec, args: dict[str, Any]) -> bool:
+    """恒真确认回调：用于 --yes，跳过写前确认。"""
+    return True
 
 
-async def _consume(agent: Agent, prompt: str) -> int:
+async def _stdin_confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
+    """默认写前确认：在标准错误显示工具与完整参数，从标准输入读取 y/N。"""
+    pretty = json.dumps(args, ensure_ascii=False)
+    print(f"\n[确认] 工具 {spec.name} 请求执行：{pretty}", file=sys.stderr, flush=True)
+    print("允许执行? [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = await asyncio.to_thread(input)
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _persist_settings(store: SQLiteStore, config: Config, *, confirm: bool) -> None:
+    """把非敏感配置写入 setting 表；绝不写入 API_KEY。"""
+    settings = {
+        "model": config.model,
+        "base_url": config.base_url,
+        "workspace": str(config.workspace),
+        "mode": config.mode,
+        "confirm": "true" if confirm else "false",
+        "thinking": config.thinking,
+    }
+    for key, value in settings.items():
+        store.set_setting(key, value)
+
+
+async def _consume(
+    agent: Agent,
+    prompt: str,
+    *,
+    session_id: str | None = None,
+) -> int:
     """消费事件流：边打印过程，边收集最后一轮的正文作为最终回答。"""
     current_text = ""
     final_text = ""
     reasoning_open = False
     message_open = False
+    session_printed = False
     finished_ok = False
     has_terminal = False
 
-    async for event in agent.run(prompt):
+    async for event in agent.run(prompt, session_id=session_id):
         data = event.data
+        if not session_printed and event.type != "error":
+            print(f"会话：{event.session_id}", flush=True)
+            session_printed = True
         if event.type == "thinking":
             phase = data.get("phase")
             if phase == "start":
@@ -176,35 +270,184 @@ async def _consume(agent: Agent, prompt: str) -> int:
     return 0
 
 
-async def _run_once(prompt: str, config: Config) -> int:
-    """组装 P1 各组件并运行一次任务。"""
+async def _run_task(
+    prompt: str,
+    config: Config,
+    *,
+    session_id: str | None,
+    yes: bool,
+) -> int:
+    """组装 P2a 组件并运行一次任务（SQLite 落盘、权限与确认）。"""
+    if config.mode == "full":
+        print(
+            "[警告] 权限模式 full：已取消工作区路径与 Shell 白名单限制，"
+            "模型可访问本机任意路径，请谨慎使用。",
+            file=sys.stderr,
+            flush=True,
+        )
     registry = discover_tools()
-    executor = Executor(registry, workspace=config.workspace)
-    store = MemoryStore()
-    model = ModelAdapter(config)
-    agent = Agent(
-        model=model,
-        registry=registry,
-        executor=executor,
-        store=store,
-        config=config,
+    confirm: ConfirmCallback = _allow_all if yes else _stdin_confirm
+    executor = Executor(
+        registry,
+        workspace=config.workspace,
+        confirm=confirm,
+        demo_db=Path.cwd() / "data" / "demo.db",
+        timeout_overrides={"shell": config.shell_timeout},
     )
-    return await _consume(agent, prompt)
+    model = ModelAdapter(config)
+    if session_id is not None and not Path(DEFAULT_DB_PATH).exists():
+        return _print_cli_error(f"会话不存在：{session_id}")
+    with SQLiteStore(DEFAULT_DB_PATH) as store:
+        if session_id is not None and store.get_conversation(session_id) is None:
+            return _print_cli_error(f"会话不存在：{session_id}")
+        config.workspace.mkdir(parents=True, exist_ok=True)
+        _persist_settings(store, config, confirm=not yes)
+        agent = Agent(
+            model=model,
+            registry=registry,
+            executor=executor,
+            store=store,
+            config=config,
+        )
+        return await _consume(agent, prompt, session_id=session_id)
+
+
+def _print_conversations(rows: list[ConversationRow]) -> None:
+    """按表格行打印会话列表。"""
+    if not rows:
+        print("（暂无会话）", flush=True)
+        return
+    print("会话编号\t标题\t模型\t更新时间", flush=True)
+    for row in rows:
+        title = row.title.replace("\t", " ")
+        print(f"{row.id}\t{title}\t{row.model}\t{row.updated_at}", flush=True)
+
+
+def _print_indented(text: str, prefix: str = "    ") -> None:
+    """打印多行文本，每行加固定缩进。"""
+    for line in text.splitlines() or [""]:
+        print(f"{prefix}{line}", flush=True)
+
+
+def _print_session_detail(
+    session: ConversationRow,
+    messages: list[MessageRow],
+    logs: list[ToolLogRow],
+) -> None:
+    """打印一个会话的元数据、消息与工具调用记录（供 --show 使用）。"""
+    print(f"会话：{session.id}", flush=True)
+    print(f"标题：{session.title}", flush=True)
+    print(f"模型：{session.model}", flush=True)
+    print(f"创建：{session.created_at}", flush=True)
+    print(f"更新：{session.updated_at}", flush=True)
+    print("\n--- 消息 ---", flush=True)
+    if not messages:
+        print("（暂无消息）", flush=True)
+    for message in messages:
+        header = f"#{message.seq} [{message.role}]"
+        if message.tool_call_id is not None:
+            header += f" (call_id={message.tool_call_id})"
+        print(header, flush=True)
+        _print_indented(message.content if message.content else "（空）")
+        if message.reasoning_content is not None:
+            print("    reasoning_content:", flush=True)
+            _print_indented(message.reasoning_content, prefix="      ")
+        if message.tool_calls is not None:
+            print("    tool_calls:", flush=True)
+            _print_indented(message.tool_calls, prefix="      ")
+    print("\n--- 工具调用记录 ---", flush=True)
+    if not logs:
+        print("（无工具调用记录）", flush=True)
+    for index, log in enumerate(logs, start=1):
+        print(
+            f"#{index} turn={log.turn} {log.tool_name} "
+            f"call_id={log.call_id} status={log.status} "
+            f"elapsed_ms={log.elapsed_ms}",
+            flush=True,
+        )
+        print(f"    参数：{log.arguments}", flush=True)
+        print("    结果：", flush=True)
+        _print_indented(log.result, prefix="      ")
+
+
+def _handle_list() -> int:
+    """处理 --list：列出历史会话；数据库不存在时输出空提示且不创建文件。"""
+    db_path = Path(DEFAULT_DB_PATH)
+    if not db_path.exists():
+        print("（暂无会话）", flush=True)
+        return 0
+    try:
+        with SQLiteStore(db_path) as store:
+            rows = store.list_conversations()
+    except sqlite3.Error as exc:
+        return _print_cli_error(f"读取会话数据库失败：{exc}")
+    _print_conversations(rows)
+    return 0
+
+
+def _handle_show(session_id: str) -> int:
+    """处理 --show <id>：打印会话消息与工具记录；不存在时报错退出。"""
+    db_path = Path(DEFAULT_DB_PATH)
+    if not db_path.exists():
+        return _print_cli_error(f"会话不存在：{session_id}")
+    try:
+        with SQLiteStore(db_path) as store:
+            session = store.get_conversation(session_id)
+            if session is None:
+                return _print_cli_error(f"会话不存在：{session_id}")
+            messages = store.get_message_rows(session_id)
+            logs = store.get_tool_logs(session_id)
+    except sqlite3.Error as exc:
+        return _print_cli_error(f"读取会话数据库失败：{exc}")
+    _print_session_detail(session, messages, logs)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """命令行主函数：成功返回 0，配置或运行错误返回非零。"""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.list_sessions or args.show is not None:
+        if (
+            args.prompt is not None
+            or args.session is not None
+            or args.thinking is not None
+            or args.mode is not None
+            or args.yes
+        ):
+            parser.error(
+                "--list / --show 不能与任务文本、--session、"
+                "--thinking、--mode、--yes 同用"
+            )
+        if args.list_sessions:
+            return _handle_list()
+        assert args.show is not None
+        return _handle_show(args.show)
+
+    if args.prompt is None:
+        if args.session is not None:
+            parser.error(
+                "--session 在 P2a 需要同时提供任务文本；交互式恢复将在 P2b 提供"
+            )
+        parser.error(
+            "P2a 需要提供任务文本，或使用 --list / --show；交互式 TUI 将在 P2b 提供"
+        )
+
     try:
-        config = load_config(thinking=args.thinking)
+        config = load_config(thinking=args.thinking, mode=args.mode)
     except ConfigError as exc:
         _print_error("config_error", str(exc))
         return 1
     try:
-        return asyncio.run(_run_once(args.prompt, config))
+        return asyncio.run(
+            _run_task(args.prompt, config, session_id=args.session, yes=args.yes)
+        )
     except ModelError as exc:
         _print_error(exc.code, exc.message)
+        return 1
+    except (sqlite3.Error, OSError) as exc:
+        _print_error("internal_error", f"会话或工作区读写失败：{exc}")
         return 1
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr, flush=True)

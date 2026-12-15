@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -13,6 +14,8 @@ MODE_VALUES: tuple[str, ...] = ("read-only", "workspace", "full")
 DEFAULT_THINKING = "high"
 DEFAULT_MODE = "workspace"
 DEFAULT_WORKSPACE = "workspace"
+DEFAULT_SHELL_TIMEOUT = 10.0
+MAX_SHELL_TIMEOUT = 60.0
 DEFAULT_ENV_FILE = Path(".env")
 
 _KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -32,6 +35,7 @@ class Config:
     thinking: str = DEFAULT_THINKING
     mode: str = DEFAULT_MODE
     workspace: Path = Path(DEFAULT_WORKSPACE)
+    shell_timeout: float = DEFAULT_SHELL_TIMEOUT
 
 
 def _parse_value(raw_value: str) -> str:
@@ -72,11 +76,13 @@ def load_config(
     *,
     environ: Mapping[str, str] | None = None,
     thinking: str | None = None,
+    mode: str | None = None,
 ) -> Config:
-    """读取配置：环境变量优先于 .env，thinking 参数优先于两者。
+    """读取配置：环境变量优先于 .env，thinking/mode 参数优先于两者。
 
     缺少 MODEL / BASE_URL / API_KEY 时返回空字符串，由 Agent.run 统一报
-    config_error；非法的 THINKING / MODE 取值抛出 ConfigError。
+    config_error；非法的 THINKING / MODE / SHELL_TIMEOUT 取值抛出 ConfigError。
+    SHELL_TIMEOUT 默认 10 秒，超过 60 秒时封顶为 60 秒。
     """
     env = os.environ if environ is None else environ
     file_values: dict[str, str] = {}
@@ -101,7 +107,10 @@ def load_config(
             f"THINKING 取值无效：{selected_thinking!r}（可选：low/high/max）"
         )
 
-    selected_mode = (raw("MODE", DEFAULT_MODE) or DEFAULT_MODE).strip()
+    if mode is not None:
+        selected_mode = mode.strip()
+    else:
+        selected_mode = (raw("MODE", DEFAULT_MODE) or DEFAULT_MODE).strip()
     if selected_mode not in MODE_VALUES:
         raise ConfigError(
             f"MODE 取值无效：{selected_mode!r}（可选：read-only/workspace/full）"
@@ -112,6 +121,21 @@ def load_config(
     if not workspace.is_absolute():
         workspace = (Path.cwd() / workspace).resolve()
 
+    raw_shell_timeout = (raw("SHELL_TIMEOUT", "") or "").strip()
+    shell_timeout = DEFAULT_SHELL_TIMEOUT
+    if raw_shell_timeout:
+        try:
+            parsed_shell_timeout = float(raw_shell_timeout)
+        except ValueError as exc:
+            raise ConfigError(
+                f"SHELL_TIMEOUT 取值无效：{raw_shell_timeout!r}（应为正数，上限 60 秒）"
+            ) from exc
+        if not math.isfinite(parsed_shell_timeout) or parsed_shell_timeout <= 0:
+            raise ConfigError(
+                f"SHELL_TIMEOUT 取值无效：{raw_shell_timeout!r}（应为正数，上限 60 秒）"
+            )
+        shell_timeout = min(parsed_shell_timeout, MAX_SHELL_TIMEOUT)
+
     return Config(
         model=raw("MODEL").strip(),
         base_url=raw("BASE_URL").strip(),
@@ -119,4 +143,5 @@ def load_config(
         thinking=selected_thinking,
         mode=selected_mode,
         workspace=workspace,
+        shell_timeout=shell_timeout,
     )

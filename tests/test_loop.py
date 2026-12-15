@@ -850,7 +850,15 @@ async def test_tools_parameter_controls_schemas() -> None:
     """工具过滤：空列表不传工具；名单只传 calculator；None 传全部工具。"""
     registry = discover_tools()
     all_names = {schema["function"]["name"] for schema in registry.schemas(None)}
-    assert all_names == {"calculator", "now"}
+    assert all_names == {
+        "calculator",
+        "fetch_url",
+        "file_read",
+        "file_write",
+        "now",
+        "shell",
+        "sql_query",
+    }
 
     model_empty = FakeModel([stream_items(texts=("直接回答",), usage=make_usage())])
     agent_empty = make_agent(model_empty, registry=registry)

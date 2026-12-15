@@ -1,7 +1,9 @@
-"""工具执行器：参数解析、Schema 子集校验、超时控制与异常值化。
+"""工具执行器：参数解析、Schema 校验、权限与确认、限时执行与结果截断。
 
-P1 只负责安全地执行单个工具调用并把成功、失败、超时都变成 ``ExecutionResult``，
-不把异常抛给循环；权限判断、写前确认与结果截断属于 P2a，不在这里实现。
+一次 ``execute`` 的流程：解析 JSON 参数 → 查注册表 → Schema 子集校验 → 权限判断
+（``read-only`` 拒绝写工具）→ 写工具确认回调 → 注入 ``ToolContext`` 后限时执行
+handler → 返回值字符串化 → 按 8000 字符上限截断。无论成功、失败、超时还是拒绝，
+执行器都返回 ``ExecutionResult``，不把异常抛给循环。
 """
 
 from __future__ import annotations
@@ -10,21 +12,31 @@ import asyncio
 import inspect
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agent.model import ToolCall
-from agent.registry import ToolRegistry
+from agent.registry import ToolRegistry, ToolSpec
 
 __all__ = [
+    "TOOL_RESULT_LIMIT",
+    "ConfirmCallback",
     "ExecutionResult",
     "Executor",
     "ToolContext",
     "ToolError",
     "ToolTimeout",
 ]
+
+# 工具结果文本上限（5.7）：超过后保留前 6000 + 后 1500，中间插入截断标记。
+TOOL_RESULT_LIMIT = 8000
+_TRUNCATE_HEAD = 6000
+_TRUNCATE_TAIL = 1500
+
+# 写前确认回调：入参为工具定义与解析后的参数，可同步返回 bool 或返回 awaitable。
+ConfirmCallback = Callable[[ToolSpec, dict[str, Any]], Awaitable[bool] | bool]
 
 _TYPE_LABELS: dict[str, str] = {
     "string": "字符串",
@@ -47,7 +59,11 @@ class ToolTimeout(Exception):
 
 @dataclass
 class ExecutionResult:
-    """一次工具调用的执行结果；``ok`` 等价于 ``status == "ok"``。"""
+    """一次工具调用的执行结果；``ok`` 等价于 ``status == "ok"``。
+
+    ``status`` 取值：``ok`` / ``error`` / ``timeout`` / ``denied``；``text`` 是已按
+    上限截断的最终文本，回填模型、事件与数据库都用这一份。
+    """
 
     ok: bool
     status: str
@@ -57,11 +73,12 @@ class ExecutionResult:
 
 @dataclass
 class ToolContext:
-    """执行时注入给工具的上下文：工作区、权限模式与本次超时秒数。"""
+    """执行时注入给工具的上下文：工作区、权限模式、有效超时与演示库路径。"""
 
     workspace: Path
     mode: str
     timeout: float
+    demo_db: Path | None = None
 
 
 def _describe_type(value: Any) -> str:
@@ -221,34 +238,88 @@ def _stringify_result(value: Any) -> str:
     return str(value)
 
 
+def _truncate_text(text: str) -> str:
+    """按 5.7 规则截断过长文本：保留前 6000 + 后 1500，中间插入截断标记。
+
+    长度不超过 :data:`TOOL_RESULT_LIMIT` 时原样返回；否则省略字符数
+    ``N = 原长 - 7500``，标记形如 ``...[已截断 N 字符]...``。
+    """
+    total = len(text)
+    if total <= TOOL_RESULT_LIMIT:
+        return text
+    omitted = total - _TRUNCATE_HEAD - _TRUNCATE_TAIL
+    return (
+        f"{text[:_TRUNCATE_HEAD]}...[已截断 {omitted} 字符]...{text[-_TRUNCATE_TAIL:]}"
+    )
+
+
 def _make_result(status: str, text: str, started: float) -> ExecutionResult:
-    """按状态、文本与起始时间构造结果；耗时四舍五入到整数毫秒。"""
+    """按状态、文本与起始时间构造结果；耗时四舍五入到整数毫秒，文本统一截断。"""
     elapsed_ms = round((time.perf_counter() - started) * 1000)
     return ExecutionResult(
         ok=status == "ok",
         status=status,
-        text=text,
+        text=_truncate_text(text),
         elapsed_ms=elapsed_ms,
     )
 
 
 class Executor:
-    """工具执行器：查表、校验、限时执行 handler，并把失败与超时值化为结果。"""
+    """工具执行器：权限与确认、限时执行 handler，并把失败与超时值化为结果。"""
 
     def __init__(
-        self, registry: ToolRegistry, *, workspace: Path | None = None
+        self,
+        registry: ToolRegistry,
+        *,
+        workspace: Path | None = None,
+        confirm: ConfirmCallback | None = None,
+        demo_db: Path | None = None,
+        timeout_overrides: Mapping[str, float] | None = None,
     ) -> None:
-        """保存注册表与工作区路径；工作区缺省为当前工作目录下的 ``workspace``。"""
+        """保存注册表、工作区、确认回调、演示库路径与超时覆盖。
+
+        ``workspace`` 缺省为当前工作目录下的 ``workspace``；``demo_db`` 缺省为
+        当前工作目录下的 ``data/demo.db``；``confirm`` 缺省为 None，此时写工具
+        默认被拒绝；``timeout_overrides`` 按工具名覆盖 ``spec.timeout``。
+        """
         self.registry = registry
         self.workspace = (
             Path(workspace) if workspace is not None else Path.cwd() / "workspace"
         )
+        self.confirm = confirm
+        self.demo_db = (
+            Path(demo_db) if demo_db is not None else Path.cwd() / "data" / "demo.db"
+        )
+        self.timeout_overrides: dict[str, float] = (
+            dict(timeout_overrides) if timeout_overrides is not None else {}
+        )
+
+    async def _confirm_write(self, spec: ToolSpec, args: dict[str, Any]) -> str | None:
+        """请求写前确认：允许返回 None，拒绝或回调异常返回中文拒绝文本。
+
+        回调可以是同步函数，也可以返回 awaitable；回调抛出的普通异常按“拒绝”
+        处理（fail-closed），不向循环传播。
+        """
+        if self.confirm is None:
+            return f"写操作需要确认，但未提供确认回调，已默认拒绝：{spec.name}"
+        try:
+            outcome: object = self.confirm(spec, args)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            return f"确认过程失败，已拒绝执行写工具：{spec.name}（{detail}）"
+        if not outcome:
+            return f"用户拒绝执行写工具：{spec.name}"
+        return None
 
     async def execute(self, call: ToolCall, mode: str = "workspace") -> ExecutionResult:
         """执行一次工具调用，任何失败都转换成 ExecutionResult 返回，不抛出。
 
-        流程：解析 JSON 参数 → 查注册表 → Schema 子集校验 → 在（可选）注入
-        ToolContext 后通过 ``asyncio.to_thread`` 限时执行 handler → 返回值字符串化。
+        流程：解析 JSON 参数 → 查注册表 → Schema 子集校验 → 权限判断（``read-only``
+        拒绝写工具）→ 写工具确认回调 → 注入 ``ToolContext`` 后按有效超时执行
+        handler → 返回值字符串化 → 截断。工具不存在、参数错误与只读拒绝都在确认
+        之前返回；有效超时为 ``timeout_overrides`` 中的覆盖值或 ``spec.timeout``。
         """
         started = time.perf_counter()
 
@@ -270,22 +341,40 @@ class Executor:
         if validation_error is not None:
             return _make_result("error", validation_error, started)
 
+        if mode == "read-only" and spec.permission == "write":
+            return _make_result(
+                "denied",
+                f"权限模式 read-only 不允许执行写工具：{spec.name}",
+                started,
+            )
+
+        if spec.permission == "write":
+            denial = await self._confirm_write(spec, args)
+            if denial is not None:
+                return _make_result("denied", denial, started)
+
         handler = spec.handler
         if handler is None:
             return _make_result("error", f"工具未实现：{spec.name}", started)
 
-        ctx = ToolContext(workspace=self.workspace, mode=mode, timeout=spec.timeout)
+        effective_timeout = self.timeout_overrides.get(spec.name, spec.timeout)
+        ctx = ToolContext(
+            workspace=self.workspace,
+            mode=mode,
+            timeout=effective_timeout,
+            demo_db=self.demo_db,
+        )
         kwargs: dict[str, Any] = dict(args)
         if _accepts_context(handler):
             kwargs["ctx"] = ctx
 
         try:
             value = await asyncio.wait_for(
-                asyncio.to_thread(handler, **kwargs), timeout=spec.timeout
+                asyncio.to_thread(handler, **kwargs), timeout=effective_timeout
             )
         except (ToolTimeout, TimeoutError) as exc:
             detail = str(exc).strip()
-            message = detail or f"工具执行超时（超过 {spec.timeout:g} 秒）"
+            message = detail or f"工具执行超时（超过 {effective_timeout:g} 秒）"
             return _make_result("timeout", message, started)
         except ToolError as exc:
             detail = str(exc).strip()

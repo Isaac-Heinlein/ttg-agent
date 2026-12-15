@@ -8,8 +8,10 @@ import pytest
 
 from agent.config import (
     DEFAULT_MODE,
+    DEFAULT_SHELL_TIMEOUT,
     DEFAULT_THINKING,
     DEFAULT_WORKSPACE,
+    MAX_SHELL_TIMEOUT,
     Config,
     ConfigError,
     load_config,
@@ -250,3 +252,97 @@ def test_blank_thinking_and_mode_fall_back_to_defaults(tmp_path: Path) -> None:
     config = load_config(env_file, environ={})
     assert config.thinking == "high"
     assert config.mode == "workspace"
+
+
+def test_config_shell_timeout_defaults() -> None:
+    """Config 的 shell_timeout 默认为 10 秒，上限常量为 60 秒。"""
+    config = Config(
+        model="fake-model",
+        base_url="https://example.test",
+        api_key="test-key",
+    )
+    assert config.shell_timeout == 10.0 == DEFAULT_SHELL_TIMEOUT
+    assert MAX_SHELL_TIMEOUT == 60.0
+
+
+def test_shell_timeout_defaults_to_ten(tmp_path: Path) -> None:
+    """未配置或留空 SHELL_TIMEOUT 时使用默认值 10 秒。"""
+    assert load_config(None, environ={}).shell_timeout == 10.0
+    blank_env = write_env_file(tmp_path, "SHELL_TIMEOUT=\n")
+    assert load_config(blank_env, environ={}).shell_timeout == 10.0
+
+
+def test_shell_timeout_from_env_file_and_environment(tmp_path: Path) -> None:
+    """SHELL_TIMEOUT 从 .env 解析为浮点数，环境变量优先于 .env。"""
+    env_file = write_env_file(tmp_path, "SHELL_TIMEOUT=25\n")
+    assert load_config(env_file, environ={}).shell_timeout == 25.0
+    config = load_config(env_file, environ={"SHELL_TIMEOUT": "45.5"})
+    assert config.shell_timeout == 45.5
+    assert load_config(None, environ={"SHELL_TIMEOUT": "30"}).shell_timeout == 30.0
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("60", 60.0), ("60.5", 60.0), ("120", 60.0), ("999", 60.0)],
+)
+def test_shell_timeout_over_max_is_capped(raw: str, expected: float) -> None:
+    """SHELL_TIMEOUT 超过 60 秒时封顶为 60 秒。"""
+    config = load_config(None, environ={"SHELL_TIMEOUT": raw})
+    assert config.shell_timeout == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["abc", "10s", "0", "-5", "nan", "inf", "-inf"],
+)
+def test_invalid_shell_timeout_raises_config_error_without_leaking_secret(
+    raw: str,
+) -> None:
+    """非数字、非正数与非有限值都抛 ConfigError，且错误信息不泄露 API_KEY。"""
+    environ = {
+        "MODEL": "fake-model",
+        "BASE_URL": "https://example.test",
+        "API_KEY": SECRET,
+        "SHELL_TIMEOUT": raw,
+    }
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(None, environ=environ)
+    message = str(excinfo.value)
+    assert "SHELL_TIMEOUT" in message
+    assert SECRET not in message
+
+
+def test_mode_argument_overrides_env_and_file(tmp_path: Path) -> None:
+    """参数 mode 的优先级高于环境变量与 .env；传 None 时沿用环境变量。"""
+    env_file = write_env_file(tmp_path, "MODE=read-only\n")
+    env = {"MODE": "workspace"}
+    assert load_config(env_file, environ=env, mode="full").mode == "full"
+    assert load_config(env_file, environ=env, mode=None).mode == "workspace"
+    assert load_config(env_file, environ={}, mode="full").mode == "full"
+    assert load_config(env_file, environ={}, mode="read-only").mode == "read-only"
+    assert load_config(None, environ={}, mode="workspace").mode == "workspace"
+    assert load_config(None, environ={}, mode=" full ").mode == "full"
+
+
+def test_mode_argument_combines_with_thinking_argument(tmp_path: Path) -> None:
+    """参数 mode 与 thinking 可同时覆盖环境变量与 .env 中的对应项。"""
+    env_file = write_env_file(
+        tmp_path,
+        f"THINKING=low\nMODE=workspace\nAPI_KEY={SECRET}\n",
+    )
+    config = load_config(
+        env_file,
+        environ={"THINKING": "high", "MODE": "workspace"},
+        thinking="max",
+        mode="read-only",
+    )
+    assert config.thinking == "max"
+    assert config.mode == "read-only"
+    assert config.api_key == SECRET
+
+
+@pytest.mark.parametrize("bad_mode", ["admin", "readonly", "READ-ONLY"])
+def test_invalid_mode_argument_raises_config_error(bad_mode: str) -> None:
+    """参数 mode 非法时抛 ConfigError。"""
+    with pytest.raises(ConfigError, match="MODE"):
+        load_config(None, environ={}, mode=bad_mode)

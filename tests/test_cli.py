@@ -1,7 +1,8 @@
-"""单次任务命令行的单测（P1）：注入假配置与假模型，不读真实 .env、不发起网络。"""
+"""单次任务命令行回归（P1→P2a）：注入假配置与假模型，不读真实 .env、不发起网络。"""
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from pathlib import Path
@@ -16,6 +17,13 @@ from agent.loop import ModelProtocol
 from agent.model import ModelError, StreamItem, ToolCall
 
 TEST_API_KEY = "test-secret-key"
+SESSION_PATTERN = re.compile(r"会话：([0-9a-f]{12})")
+
+
+@pytest.fixture(autouse=True)
+def isolate_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """把每个测试的工作目录固定到 tmp_path，避免在项目根生成 data/agent.db。"""
+    monkeypatch.chdir(tmp_path)
 
 
 def make_config(
@@ -40,11 +48,13 @@ def make_config(
 def install_load_config(
     monkeypatch: pytest.MonkeyPatch, config: Config
 ) -> list[dict[str, Any]]:
-    """替换 CLI 的 load_config，返回每次调用的 thinking 参数记录。"""
+    """替换 CLI 的 load_config，返回每次调用的 thinking/mode 参数记录。"""
     load_calls: list[dict[str, Any]] = []
 
-    def fake_load_config(*, thinking: str | None = None) -> Config:
-        load_calls.append({"thinking": thinking})
+    def fake_load_config(
+        *, thinking: str | None = None, mode: str | None = None
+    ) -> Config:
+        load_calls.append({"thinking": thinking, "mode": mode})
         return config
 
     monkeypatch.setattr(cli, "load_config", fake_load_config)
@@ -92,7 +102,7 @@ def test_direct_answer_returns_zero_and_prints_answer(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """直接回答：退出码 0，输出流式正文、done 信息与最终回答，且不泄露密钥。"""
+    """直接回答：退出码 0，输出会话编号、流式正文、done 信息与最终回答，不泄露密钥。"""
     config = make_config(tmp_path)
     model = FakeModel(
         [
@@ -109,6 +119,7 @@ def test_direct_answer_returns_zero_and_prints_answer(
 
     captured = capsys.readouterr()
     assert exit_code == 0
+    assert SESSION_PATTERN.search(captured.out) is not None
     assert "回答：" in captured.out
     assert "你好，我是测试助手。" in captured.out
     assert "[用量] prompt=12 completion=8 total=20" in captured.out
@@ -118,17 +129,25 @@ def test_direct_answer_returns_zero_and_prints_answer(
     assert "tokens: prompt=12 completion=8 total=20" in captured.out
     assert "最终回答：" in captured.out
     assert "你好，我是测试助手。" in captured.out.split("最终回答：")[-1]
+    assert captured.out.index("会话：") < captured.out.index("[完成]")
     assert captured.err == ""
     assert TEST_API_KEY not in captured.out + captured.err
     assert "sk-" not in captured.out + captured.err
-    assert load_calls == [{"thinking": None}]
+    assert load_calls == [{"thinking": None, "mode": None}]
     assert adapter_configs == [config]
+    assert (tmp_path / "data" / "agent.db").exists()
     assert len(model.calls) == 1
     assert model.calls[0][0]["role"] == "system"
     assert model.calls[0][-1] == {"role": "user", "content": "你好"}
-    assert {"now", "calculator"} <= {
-        schema["function"]["name"] for schema in model.tool_schemas[0]
-    }
+    assert {
+        "now",
+        "calculator",
+        "file_read",
+        "file_write",
+        "fetch_url",
+        "sql_query",
+        "shell",
+    } <= {schema["function"]["name"] for schema in model.tool_schemas[0]}
 
 
 def test_calculator_tool_call_prints_tool_and_final_answer(
@@ -168,6 +187,7 @@ def test_calculator_tool_call_prints_tool_and_final_answer(
     captured = capsys.readouterr()
     out = captured.out
     assert exit_code == 0
+    assert SESSION_PATTERN.search(out) is not None
     assert "调用工具 calculator" in out
     assert '"expression": "123*456"' in out
     assert "calculator 成功" in out
@@ -178,11 +198,13 @@ def test_calculator_tool_call_prints_tool_and_final_answer(
     assert "reason=completed" in out
     assert "轮次=2" in out
     assert "prompt=50 completion=22 total=72" in out
+    assert out.index("会话：") < out.index("调用工具 calculator")
     assert out.index("调用工具 calculator") < out.index("calculator 成功")
     assert out.index("calculator 成功") < out.index("最终回答：")
     assert captured.err == ""
     assert TEST_API_KEY not in out + captured.err
     assert "sk-" not in out + captured.err
+    assert (tmp_path / "data" / "agent.db").exists()
     assert len(model.calls) == 2
     second_messages = model.calls[1]
     assistant_messages = [
@@ -224,7 +246,8 @@ def test_thinking_flag_is_forwarded_to_load_config(
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert load_calls == [{"thinking": level}]
+    assert SESSION_PATTERN.search(captured.out) is not None
+    assert load_calls == [{"thinking": level, "mode": None}]
     assert adapter_configs == [config]
     assert adapter_configs[0].thinking == level
     assert "最终回答：" in captured.out
@@ -261,6 +284,7 @@ def test_missing_required_config_reports_config_error(
     assert "config_error" in captured.err
     assert missing_name in captured.err
     assert captured.out == ""
+    assert "会话：" not in captured.out
     assert "最终回答：" not in captured.out
     assert "[完成]" not in captured.out
     assert model.calls == []
@@ -287,15 +311,19 @@ def test_missing_api_key_with_real_model_adapter_reports_config_error(
     assert captured.out == ""
     assert "最终回答：" not in captured.out
     assert "sk-" not in captured.out + captured.err
+    assert not (tmp_path / "data" / "agent.db").exists()
 
 
 def test_config_error_from_load_config_prints_error_and_returns_one(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     """load_config 抛 ConfigError 时打印 config_error 到 stderr，不构造模型。"""
 
-    def fake_load_config(*, thinking: str | None = None) -> Config:
+    def fake_load_config(
+        *, thinking: str | None = None, mode: str | None = None
+    ) -> Config:
         raise ConfigError(f"THINKING 取值无效：{thinking!r}（可选：low/high/max）")
 
     def fail_model_adapter(config: Config) -> ModelProtocol:
@@ -313,6 +341,7 @@ def test_config_error_from_load_config_prints_error_and_returns_one(
     assert "THINKING 取值无效" in captured.err
     assert captured.out == ""
     assert "最终回答：" not in captured.out
+    assert not (tmp_path / "data" / "agent.db").exists()
 
 
 def test_model_error_event_prints_error_and_returns_one(
@@ -331,6 +360,7 @@ def test_model_error_event_prints_error_and_returns_one(
 
     captured = capsys.readouterr()
     assert exit_code == 1
+    assert SESSION_PATTERN.search(captured.out) is not None
     assert "model_error" in captured.err
     assert "上游服务错误" in captured.err
     assert "***" in captured.err
@@ -354,6 +384,7 @@ def test_unexpected_model_exception_returns_internal_error(
 
     captured = capsys.readouterr()
     assert exit_code == 1
+    assert SESSION_PATTERN.search(captured.out) is not None
     assert "internal_error" in captured.err
     assert "RuntimeError" in captured.err
     assert "意外崩溃" in captured.err
@@ -365,9 +396,11 @@ def test_missing_prompt_exits_with_argparse_error(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """缺少位置参数 prompt 时 argparse 以退出码 2 结束，不读取配置。"""
+    """既无任务文本也无 --list/--show 时 argparse 报参数错误（P2a 退出码 2）。"""
 
-    def fail_load_config(*, thinking: str | None = None) -> Config:
+    def fail_load_config(
+        *, thinking: str | None = None, mode: str | None = None
+    ) -> Config:
         raise AssertionError("参数解析失败时不应读取配置")
 
     monkeypatch.setattr(cli, "load_config", fail_load_config)
@@ -378,7 +411,8 @@ def test_missing_prompt_exits_with_argparse_error(
     captured = capsys.readouterr()
     assert excinfo.value.code == 2
     assert "usage:" in captured.err
-    assert "prompt" in captured.err
+    assert "任务文本" in captured.err
+    assert "P2b" in captured.err
     assert captured.out == ""
 
 
@@ -388,7 +422,9 @@ def test_invalid_thinking_choice_is_rejected_by_argparse(
 ) -> None:
     """--thinking 只接受 low/high/max，非法取值由 argparse 拒绝（退出码 2）。"""
 
-    def fail_load_config(*, thinking: str | None = None) -> Config:
+    def fail_load_config(
+        *, thinking: str | None = None, mode: str | None = None
+    ) -> Config:
         raise AssertionError("参数解析失败时不应读取配置")
 
     monkeypatch.setattr(cli, "load_config", fail_load_config)
@@ -400,6 +436,29 @@ def test_invalid_thinking_choice_is_rejected_by_argparse(
     assert excinfo.value.code == 2
     assert "ultra" in captured.err
     assert "--thinking" in captured.err
+    assert captured.out == ""
+
+
+def test_invalid_mode_choice_is_rejected_by_argparse(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--mode 只接受 read-only/workspace/full，非法取值由 argparse 拒绝（退出码 2）。"""
+
+    def fail_load_config(
+        *, thinking: str | None = None, mode: str | None = None
+    ) -> Config:
+        raise AssertionError("参数解析失败时不应读取配置")
+
+    monkeypatch.setattr(cli, "load_config", fail_load_config)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["任务", "--mode", "admin"])
+
+    captured = capsys.readouterr()
+    assert excinfo.value.code == 2
+    assert "admin" in captured.err
+    assert "--mode" in captured.err
     assert captured.out == ""
 
 
@@ -417,7 +476,7 @@ def test_cli_reads_tmp_env_file_and_applies_thinking_override(
     argv: list[str],
     expected_thinking: str,
 ) -> None:
-    """chdir(tmp_path) 后用真实 load_config 只读临时 .env；--thinking 覆盖文件值。"""
+    """用 chdir(tmp_path) 后的临时 .env 走真实 load_config；--thinking 覆盖文件值。"""
     (tmp_path / ".env").write_text(
         "MODEL=tmp-model\n"
         "BASE_URL=https://tmp.example.test\n"
@@ -427,7 +486,15 @@ def test_cli_reads_tmp_env_file_and_applies_thinking_override(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    for name in ("MODEL", "BASE_URL", "API_KEY", "THINKING", "MODE", "WORKSPACE"):
+    for name in (
+        "MODEL",
+        "BASE_URL",
+        "API_KEY",
+        "THINKING",
+        "MODE",
+        "WORKSPACE",
+        "SHELL_TIMEOUT",
+    ):
         monkeypatch.delenv(name, raising=False)
     model = FakeModel(
         [
@@ -449,13 +516,17 @@ def test_cli_reads_tmp_env_file_and_applies_thinking_override(
 
     captured = capsys.readouterr()
     assert exit_code == 0
+    assert SESSION_PATTERN.search(captured.out) is not None
     assert len(adapter_configs) == 1
     used = adapter_configs[0]
     assert used.model == "tmp-model"
     assert used.base_url == "https://tmp.example.test"
     assert used.api_key == TEST_API_KEY
     assert used.thinking == expected_thinking
+    assert used.mode == "workspace"
+    assert used.shell_timeout == 10.0
     assert used.workspace == (tmp_path / "workspace").resolve()
+    assert (tmp_path / "data" / "agent.db").exists()
     assert "来自临时配置的回答。" in captured.out
     assert captured.err == ""
     assert TEST_API_KEY not in captured.out + captured.err

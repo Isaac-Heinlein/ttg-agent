@@ -1,16 +1,23 @@
-"""工具执行器 Executor 的单元测试：参数解析、Schema 校验、超时、异常值化与字符串化。"""
+"""工具执行器 Executor 的单元测试。
+
+覆盖参数解析、Schema 校验、权限矩阵、写前确认、超时与超时覆盖、异常值化、
+返回值字符串化、8000 字符截断与 ctx 注入；P1 既有用例保持有效。
+"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from agent.executor import (
+    TOOL_RESULT_LIMIT,
+    ConfirmCallback,
     ExecutionResult,
     Executor,
     ToolContext,
@@ -86,6 +93,36 @@ def _accept_anything(**kwargs: Any) -> str:
 def _with_ctx(a: int, ctx: ToolContext) -> str:
     """把收到的上下文拼成文本，用于验证 ctx 注入。"""
     return f"a={a};workspace={ctx.workspace};mode={ctx.mode};timeout={ctx.timeout}"
+
+
+def _with_demo_db(a: int, ctx: ToolContext) -> str:
+    """把 ctx.demo_db 拼进结果，用于验证演示库路径注入。"""
+    return f"a={a};demo_db={ctx.demo_db}"
+
+
+def _write_handler(text: str) -> str:
+    """写工具的测试 handler：返回带前缀的文本。"""
+    return f"written:{text}"
+
+
+def _echo_any(text: str) -> str:
+    """原样返回 text 参数，用于构造超长结果测试截断。"""
+    return text
+
+
+def _raise_long_tool_error() -> str:
+    """抛出超过 8000 字符的 ToolError，用于验证错误文本也会截断。"""
+    raise ToolError("错" * 9000)
+
+
+def _raise_long_tool_timeout() -> str:
+    """抛出超过 8000 字符的 ToolTimeout，用于验证超时文本也会截断。"""
+    raise ToolTimeout("超" * 9000)
+
+
+def _return_long_dict() -> dict[str, Any]:
+    """返回序列化后超过 8000 字符的字典，用于验证先字符串化再截断。"""
+    return {"data": "字" * 9000}
 
 
 def _raise_tool_error() -> str:
@@ -194,6 +231,68 @@ def make_spec(
     )
 
 
+def make_write_spec(
+    name: str = "writer",
+    handler: Callable[..., Any] | None = _write_handler,
+    *,
+    timeout: float = 10.0,
+) -> ToolSpec:
+    """构造带必填 text 参数的写工具（permission=write），用于权限与确认测试。"""
+    return make_spec(
+        name,
+        handler,
+        parameters={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+        timeout=timeout,
+        permission="write",
+    )
+
+
+def make_confirm(
+    allow: bool,
+    calls: list[tuple[ToolSpec, dict[str, Any]]] | None = None,
+) -> ConfirmCallback:
+    """构造记录入参并返回固定结果的同步确认回调。"""
+    recorded = calls if calls is not None else []
+
+    def confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
+        recorded.append((spec, args))
+        return allow
+
+    return confirm
+
+
+def make_async_confirm(
+    allow: bool,
+    calls: list[tuple[ToolSpec, dict[str, Any]]],
+) -> ConfirmCallback:
+    """构造记录入参并返回 awaitable 的异步确认回调。"""
+
+    async def confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
+        await asyncio.sleep(0)
+        calls.append((spec, args))
+        return allow
+
+    return confirm
+
+
+def make_forbidden_confirm() -> ConfirmCallback:
+    """被调用即断言失败的确认回调，用于验证读工具与错误路径不会触发确认。"""
+
+    def confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
+        raise AssertionError(f"不应触发确认：{spec.name} {args}")
+
+    return confirm
+
+
+def _raising_confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
+    """确认回调内部抛异常，用于验证执行器按拒绝处理且不向外抛出。"""
+    raise RuntimeError("输入设备不可用")
+
+
 def make_call(
     name: str,
     arguments: str | dict[str, Any] = "",
@@ -215,9 +314,18 @@ async def execute_one(
     *,
     mode: str = "workspace",
     workspace: Path | None = None,
+    confirm: ConfirmCallback | None = None,
+    demo_db: Path | None = None,
+    timeout_overrides: Mapping[str, float] | None = None,
 ) -> ExecutionResult:
     """用独立注册表构造 Executor 并执行一个 ToolCall，返回执行结果。"""
-    executor = Executor(make_registry(spec), workspace=workspace)
+    executor = Executor(
+        make_registry(spec),
+        workspace=workspace,
+        confirm=confirm,
+        demo_db=demo_db,
+        timeout_overrides=timeout_overrides,
+    )
     return await executor.execute(make_call(spec.name, arguments), mode)
 
 
@@ -328,6 +436,23 @@ async def test_missing_handler_returns_error() -> None:
     assert result.ok is False
     assert result.status == "error"
     assert "未实现" in result.text
+
+
+async def test_missing_handler_write_follows_permission_and_confirm() -> None:
+    """未实现 handler 的写工具先走权限与确认：只读/未确认 denied，确认后 error。"""
+    spec = make_write_spec("no_handler_write", None)
+    readonly = await execute_one(spec, {"text": "x"}, mode="read-only")
+    assert readonly.status == "denied"
+    assert "read-only" in readonly.text
+
+    default_denied = await execute_one(spec, {"text": "x"})
+    assert default_denied.status == "denied"
+    assert "默认拒绝" in default_denied.text
+
+    confirmed = await execute_one(spec, {"text": "x"}, confirm=make_confirm(True))
+    assert confirmed.ok is False
+    assert confirmed.status == "error"
+    assert "未实现" in confirmed.text
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +819,7 @@ async def test_failures_never_raise_and_ok_matches_status() -> None:
         ),
         make_spec("err", _raise_tool_error),
         make_spec("slow", _slow_handler, timeout=0.05),
+        make_write_spec("writer"),
     )
     executor = Executor(registry)
     calls = [
@@ -706,12 +832,13 @@ async def test_failures_never_raise_and_ok_matches_status() -> None:
         make_call("add", '{"a": 1, "b": 2, "c": 3}'),
         make_call("err", "{}"),
         make_call("slow", "{}"),
+        make_call("writer", '{"text": "x"}'),
     ]
     for call in calls:
         result = await executor.execute(call)
         assert isinstance(result, ExecutionResult)
         assert result.ok == (result.status == "ok")
-        assert result.status in {"ok", "error", "timeout"}
+        assert result.status in {"ok", "error", "timeout", "denied"}
         assert isinstance(result.elapsed_ms, int)
         assert result.elapsed_ms >= 0
         assert isinstance(result.text, str)
@@ -730,5 +857,395 @@ def test_result_and_context_dataclasses() -> None:
     assert ctx.workspace == Path("workspace")
     assert ctx.mode == "read-only"
     assert ctx.timeout == 2.0
+    assert ctx.demo_db is None
+
+    ctx_with_db = ToolContext(
+        workspace=Path("workspace"),
+        mode="workspace",
+        timeout=10.0,
+        demo_db=Path("data/demo.db"),
+    )
+    assert ctx_with_db.demo_db == Path("data/demo.db")
     assert issubclass(ToolError, Exception)
     assert issubclass(ToolTimeout, Exception)
+
+
+# ---------------------------------------------------------------------------
+# 权限矩阵（P2a）
+# ---------------------------------------------------------------------------
+
+
+async def test_read_only_mode_denies_write_tools_without_confirm() -> None:
+    """read-only 下写工具直接 denied（不调用 confirm、不执行 handler），读工具照常。"""
+    calls: list[tuple[ToolSpec, dict[str, Any]]] = []
+    write_spec = make_write_spec("writer")
+    result = await execute_one(
+        write_spec,
+        {"text": "hi"},
+        mode="read-only",
+        confirm=make_confirm(True, calls),
+    )
+    assert result.ok is False
+    assert result.status == "denied"
+    assert "read-only" in result.text
+    assert "writer" in result.text
+    assert calls == []
+    assert result.elapsed_ms >= 0
+
+    read_result = await execute_one(
+        make_spec(
+            "reader",
+            _echo_any,
+            parameters={
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        ),
+        {"text": "ok"},
+        mode="read-only",
+        confirm=make_forbidden_confirm(),
+    )
+    assert read_result.ok is True
+    assert read_result.status == "ok"
+    assert read_result.text == "ok"
+
+
+@pytest.mark.parametrize("mode", ["workspace", "full"])
+async def test_write_tools_allowed_in_workspace_and_full_with_confirm(
+    mode: str,
+) -> None:
+    """验证 workspace 与 full 模式下，写工具经确认允许后正常执行；读工具无需确认。"""
+    calls: list[tuple[ToolSpec, dict[str, Any]]] = []
+    spec = make_write_spec("writer")
+    result = await execute_one(
+        spec, {"text": "hi"}, mode=mode, confirm=make_confirm(True, calls)
+    )
+    assert result.ok is True
+    assert result.status == "ok"
+    assert result.text == "written:hi"
+    assert len(calls) == 1
+    assert calls[0][0] is spec
+    assert calls[0][1] == {"text": "hi"}
+
+    read_result = await execute_one(
+        make_spec("ping", _noop), "{}", mode=mode, confirm=make_forbidden_confirm()
+    )
+    assert read_result.ok is True
+    assert read_result.text == "ok"
+
+
+async def test_denied_result_is_never_ok_and_measures_elapsed() -> None:
+    """校验 denied 结果 ok=False、status=denied、elapsed_ms 为非负整数。"""
+    result = await execute_one(
+        make_write_spec("writer"), {"text": "x"}, mode="read-only"
+    )
+    assert result.ok is False
+    assert result.status == "denied"
+    assert isinstance(result.elapsed_ms, int)
+    assert result.elapsed_ms >= 0
+
+
+# ---------------------------------------------------------------------------
+# 写前确认（P2a）
+# ---------------------------------------------------------------------------
+
+
+async def test_missing_confirm_callback_denies_write_by_default() -> None:
+    """验证无确认回调时写工具默认拒绝，文本说明默认拒绝，handler 不被调用。"""
+    calls: list[str] = []
+
+    def handler(text: str) -> str:
+        """记录被调用并返回文本；若被调用则说明默认拒绝失效。"""
+        calls.append(text)
+        return text
+
+    result = await execute_one(make_write_spec("writer", handler), {"text": "hi"})
+    assert result.ok is False
+    assert result.status == "denied"
+    assert "确认" in result.text
+    assert "默认拒绝" in result.text
+    assert "writer" in result.text
+    assert calls == []
+
+
+async def test_confirm_rejection_returns_denied_without_running_handler() -> None:
+    """确认回调返回 False 时返回 denied，文本说明用户拒绝，handler 不被调用。"""
+    calls: list[str] = []
+
+    def handler(text: str) -> str:
+        """记录被调用并返回文本；若被调用则说明拒绝失效。"""
+        calls.append(text)
+        return text
+
+    seen: list[tuple[ToolSpec, dict[str, Any]]] = []
+    result = await execute_one(
+        make_write_spec("writer", handler),
+        {"text": "hi"},
+        confirm=make_confirm(False, seen),
+    )
+    assert result.ok is False
+    assert result.status == "denied"
+    assert "拒绝" in result.text
+    assert "用户拒绝" in result.text
+    assert "writer" in result.text
+    assert calls == []
+    assert len(seen) == 1
+    assert seen[0][1] == {"text": "hi"}
+
+
+async def test_confirm_receives_spec_and_parsed_arguments() -> None:
+    """确认回调入参为 (ToolSpec, 解析后的参数 dict)，且 spec 是注册表中的对象。"""
+    seen: list[tuple[ToolSpec, dict[str, Any]]] = []
+    spec = make_write_spec("writer")
+    result = await execute_one(
+        spec,
+        {"text": "你好"},
+        confirm=make_confirm(True, seen),
+    )
+    assert result.ok is True
+    assert len(seen) == 1
+    confirm_spec, confirm_args = seen[0]
+    assert confirm_spec is spec
+    assert confirm_args == {"text": "你好"}
+    assert isinstance(confirm_args, dict)
+
+
+async def test_async_confirm_callback_is_awaited() -> None:
+    """确认回调返回 awaitable 时会被 await；返回 True 放行、返回 False 拒绝。"""
+    seen_ok: list[tuple[ToolSpec, dict[str, Any]]] = []
+    allowed = await execute_one(
+        make_write_spec("writer"),
+        {"text": "ok"},
+        confirm=make_async_confirm(True, seen_ok),
+    )
+    assert allowed.ok is True
+    assert allowed.text == "written:ok"
+    assert len(seen_ok) == 1
+
+    seen_no: list[tuple[ToolSpec, dict[str, Any]]] = []
+    denied = await execute_one(
+        make_write_spec("writer"),
+        {"text": "no"},
+        confirm=make_async_confirm(False, seen_no),
+    )
+    assert denied.ok is False
+    assert denied.status == "denied"
+    assert "用户拒绝" in denied.text
+    assert len(seen_no) == 1
+
+
+async def test_confirm_exception_is_treated_as_denial() -> None:
+    """确认回调内部抛异常时按拒绝处理（fail-closed），异常不向循环抛出。"""
+    result = await execute_one(
+        make_write_spec("writer"), {"text": "hi"}, confirm=_raising_confirm
+    )
+    assert result.ok is False
+    assert result.status == "denied"
+    assert "确认" in result.text
+    assert "拒绝" in result.text
+    assert "输入设备不可用" in result.text
+
+
+async def test_confirm_not_called_for_errors_and_read_tools() -> None:
+    """工具不存在、参数错误、只读拒绝都先于确认；读工具不触发确认。"""
+    forbidden = make_forbidden_confirm()
+    writer = make_write_spec("writer")
+    registry = make_registry(writer, make_spec("ping", _noop))
+    executor = Executor(registry, confirm=forbidden)
+
+    # 工具不存在
+    unknown = await executor.execute(make_call("nope", "{}"))
+    assert unknown.status == "error"
+    assert unknown.text == "工具不存在：nope"
+
+    # 非法 JSON
+    bad_json = await executor.execute(make_call("writer", "{bad"))
+    assert bad_json.status == "error"
+
+    # 缺必填参数
+    missing = await executor.execute(make_call("writer", "{}"))
+    assert missing.status == "error"
+    assert "缺少必填参数" in missing.text
+
+    # 类型错误
+    wrong_type = await executor.execute(make_call("writer", '{"text": 1}'))
+    assert wrong_type.status == "error"
+
+    # 多余参数
+    extra = await executor.execute(make_call("writer", '{"text": "x", "other": 1}'))
+    assert extra.status == "error"
+    assert "不支持的参数" in extra.text
+
+    # read-only 拒绝写工具（在确认之前）
+    read_only = await executor.execute(
+        make_call("writer", '{"text": "x"}'), "read-only"
+    )
+    assert read_only.status == "denied"
+    assert "read-only" in read_only.text
+
+    # 读工具不确认
+    read_result = await executor.execute(make_call("ping", "{}"), "workspace")
+    assert read_result.ok is True
+    assert read_result.text == "ok"
+
+
+# ---------------------------------------------------------------------------
+# 结果截断（P2a）
+# ---------------------------------------------------------------------------
+
+
+def _expected_truncation(text: str) -> str:
+    """按规格公式计算期望的截断结果：前 6000 + 标记 + 后 1500。"""
+    omitted = len(text) - 7500
+    return f"{text[:6000]}...[已截断 {omitted} 字符]...{text[-1500:]}"
+
+
+async def test_result_at_limit_is_not_truncated() -> None:
+    """恰好 8000 字符的结果不截断，原样返回。"""
+    assert TOOL_RESULT_LIMIT == 8000
+    text = "a" * 8000
+    spec = make_spec(
+        "echo",
+        _echo_any,
+        parameters={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    )
+    result = await execute_one(spec, {"text": text})
+    assert result.ok is True
+    assert result.text == text
+    assert "已截断" not in result.text
+
+
+async def test_result_over_limit_is_truncated_with_marker() -> None:
+    """8001 字符的结果截断为前 6000 + 后 1500 并插入标记，N = 原长 - 7500。"""
+    text = "".join(chr(ord("a") + i % 26) for i in range(8001))
+    spec = make_spec(
+        "echo",
+        _echo_any,
+        parameters={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    )
+    result = await execute_one(spec, {"text": text})
+    assert result.ok is True
+    assert result.status == "ok"
+    assert "[已截断 501 字符]" in result.text
+    assert result.text == _expected_truncation(text)
+    assert result.text.startswith(text[:6000])
+    assert result.text.endswith(text[-1500:])
+    assert len(result.text) == 6000 + len("...[已截断 501 字符]...") + 1500
+
+
+async def test_long_error_and_timeout_texts_are_truncated_but_status_kept() -> None:
+    """错误与超时文本同样截断，ok/status 保持不变。"""
+    error_result = await execute_one(make_spec("long_err", _raise_long_tool_error))
+    assert error_result.ok is False
+    assert error_result.status == "error"
+    assert "[已截断 1500 字符]" in error_result.text
+    assert error_result.text == _expected_truncation("错" * 9000)
+
+    timeout_result = await execute_one(make_spec("long_to", _raise_long_tool_timeout))
+    assert timeout_result.ok is False
+    assert timeout_result.status == "timeout"
+    assert "[已截断 1500 字符]" in timeout_result.text
+    assert timeout_result.text == _expected_truncation("超" * 9000)
+
+
+async def test_stringified_containers_are_truncated_after_json_dump() -> None:
+    """list/dict 先字符串化为 JSON 再截断，保留首尾与截断标记。"""
+    result = await execute_one(make_spec("long_dict", _return_long_dict))
+    assert result.ok is True
+    assert result.status == "ok"
+    dumped = json.dumps(_return_long_dict(), ensure_ascii=False)
+    assert len(dumped) > TOOL_RESULT_LIMIT
+    assert result.text == _expected_truncation(dumped)
+
+
+# ---------------------------------------------------------------------------
+# timeout_overrides 与 ctx.demo_db（P2a）
+# ---------------------------------------------------------------------------
+
+
+async def test_timeout_override_controls_wait_for_and_message() -> None:
+    """timeout_overrides 覆盖 spec.timeout：用于 wait_for 与超时文本。"""
+    spec = make_spec("slow", _slow_handler, timeout=10.0)
+    result = await execute_one(spec, timeout_overrides={"slow": 0.05})
+    assert result.ok is False
+    assert result.status == "timeout"
+    assert "超时" in result.text
+    assert "0.05" in result.text
+    assert result.elapsed_ms >= 40
+    assert result.elapsed_ms < 300
+
+
+async def test_timeout_override_for_shell_named_tool() -> None:
+    """CLI 传入的 ``{"shell": x}`` 覆盖生效：写工具确认后仍按覆盖值限时。"""
+    spec = make_spec("shell", _slow_handler, timeout=10.0, permission="write")
+    result = await execute_one(
+        spec,
+        "{}",
+        confirm=make_confirm(True),
+        timeout_overrides={"shell": 0.05},
+    )
+    assert result.ok is False
+    assert result.status == "timeout"
+    assert "0.05" in result.text
+    assert result.elapsed_ms >= 40
+    assert result.elapsed_ms < 300
+
+
+async def test_timeout_override_is_passed_to_context() -> None:
+    """有效超时会写入 ctx.timeout；未覆盖的工具仍用 spec.timeout。"""
+    spec = make_spec(
+        "with_ctx",
+        _with_ctx,
+        parameters={
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+        },
+        timeout=10.0,
+    )
+    overridden = await execute_one(spec, {"a": 1}, timeout_overrides={"with_ctx": 3.5})
+    assert overridden.ok is True
+    assert overridden.text == (
+        f"a=1;workspace={Path.cwd() / 'workspace'};mode=workspace;timeout=3.5"
+    )
+
+    defaulted = await execute_one(
+        spec, {"a": 1}, timeout_overrides={"other_tool": 0.01}
+    )
+    assert defaulted.ok is True
+    assert "timeout=10.0" in defaulted.text
+
+
+async def test_context_contains_demo_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 ctx 注入包含 demo_db；Executor 未传 demo_db 时默认 cwd/data/demo.db。"""
+    spec = make_spec(
+        "with_db",
+        _with_demo_db,
+        parameters={
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+        },
+    )
+    custom = tmp_path / "custom.db"
+    result = await execute_one(spec, {"a": 2}, demo_db=custom)
+    assert result.ok is True
+    assert result.text == f"a=2;demo_db={custom}"
+
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    defaulted = await execute_one(spec, {"a": 3})
+    assert defaulted.ok is True
+    assert defaulted.text == f"a=3;demo_db={cwd_dir / 'data' / 'demo.db'}"

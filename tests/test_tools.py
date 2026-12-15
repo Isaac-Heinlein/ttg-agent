@@ -29,6 +29,35 @@ from agent.tools.now import now
 
 _ISO_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
 
+# P2a 全部工具模块（按模块名排序，与 discover_tools 的导入顺序一致）。
+_TOOL_MODULE_NAMES: tuple[str, ...] = (
+    "calculator",
+    "fetch_url",
+    "file_read",
+    "file_write",
+    "now",
+    "shell",
+    "sql_query",
+)
+_EXPECTED_PERMISSIONS: dict[str, str] = {
+    "calculator": "read",
+    "fetch_url": "read",
+    "file_read": "read",
+    "file_write": "write",
+    "now": "read",
+    "shell": "write",
+    "sql_query": "read",
+}
+_EXPECTED_REQUIRED: dict[str, list[str]] = {
+    "calculator": ["expression"],
+    "fetch_url": ["url"],
+    "file_read": ["path"],
+    "file_write": ["path", "content"],
+    "now": [],
+    "shell": ["command"],
+    "sql_query": ["sql"],
+}
+
 
 def _noop() -> None:
     """什么都不做的示例处理函数。"""
@@ -404,9 +433,21 @@ def test_tool_decorator_registers_and_rejects_duplicate(
 
 
 def test_default_registry_contains_builtin_tools() -> None:
-    """真实 default_registry 已登记 now 与 calculator，超时、权限与参数 Schema 正确。"""
+    """真实 default_registry 已登记全部 7 个工具，权限、描述与参数 Schema 正确。"""
     assert isinstance(default_registry, ToolRegistry)
-    assert {"now", "calculator"} <= set(default_registry.names())
+    assert set(default_registry.names()) == set(_TOOL_MODULE_NAMES)
+    for name, permission in _EXPECTED_PERMISSIONS.items():
+        spec = default_registry.get(name)
+        assert spec is not None, f"缺少工具：{name}"
+        assert spec.permission == permission
+        assert spec.timeout == (2 if name == "now" else 10.0)
+        assert spec.handler is not None
+        assert "使用" in spec.description
+        assert "不要使用" in spec.description
+        assert spec.parameters["type"] == "object"
+        assert spec.parameters["required"] == _EXPECTED_REQUIRED[name]
+        for param in _EXPECTED_REQUIRED[name]:
+            assert spec.parameters["properties"][param]["type"] == "string"
 
     now_spec = default_registry.get("now")
     assert now_spec is not None
@@ -436,14 +477,17 @@ def test_default_registry_contains_builtin_tools() -> None:
     assert calc_handler(expression="1+1") == "2"
 
 
-def test_discover_tools_discovers_now_and_calculator(
+def test_discover_tools_discovers_all_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """discover_tools 恰好发现 now 与 calculator，并返回 default_registry 且幂等。"""
+    """发现 7 个工具（按模块名排序），返回 default_registry 且重复调用幂等。"""
+    original = discover_tools()
+    assert set(original.names()) == set(_TOOL_MODULE_NAMES)
+
     fresh = ToolRegistry()
     monkeypatch.setattr(registry_module, "default_registry", fresh)
     tools_package: ModuleType = importlib.import_module("agent.tools")
-    for short_name in ("calculator", "now"):
+    for short_name in _TOOL_MODULE_NAMES:
         module_name = f"agent.tools.{short_name}"
         old_module = sys.modules.get(module_name)
         if old_module is not None:
@@ -453,10 +497,10 @@ def test_discover_tools_discovers_now_and_calculator(
 
     found = discover_tools()
     assert found is fresh
-    assert found.names() == ["calculator", "now"]
+    assert found.names() == list(_TOOL_MODULE_NAMES)
 
     schemas = found.schemas()
-    assert [item["function"]["name"] for item in schemas] == found.names()
+    assert [item["function"]["name"] for item in schemas] == list(_TOOL_MODULE_NAMES)
     for item in schemas:
         assert item["type"] == "function"
         assert set(item["function"]) == {"name", "description", "parameters"}
@@ -464,6 +508,8 @@ def test_discover_tools_discovers_now_and_calculator(
     serialized = json.dumps(schemas, ensure_ascii=False)
     assert json.loads(serialized) == schemas
 
+    # 幂等：再次调用不重复注册、不报错，返回同一个注册表；原注册表不受影响。
     again = discover_tools()
     assert again is fresh
     assert again.names() == found.names()
+    assert set(original.names()) == set(_TOOL_MODULE_NAMES)
