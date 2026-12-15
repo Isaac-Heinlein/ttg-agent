@@ -1,35 +1,62 @@
-"""rich 终端界面（P2b/P3）：启动画面、状态栏、流式回答、工具块、斜杠命令与取消。
+"""rich 终端界面（P2b/P3）：行模式与全屏客户端模式共用的对话渲染与命令。
 
-界面只消费 ``Agent.run`` 产出的事件流，不直接调用模型或统计 token：
-状态栏中的轮次取自事件 ``turn``，``thinking``（``phase=end``）的用量显示为
-“本轮 token”，``done.usage`` 累加到本次会话的“累计 token”。当前回答与状态栏由
-``rich.live.Live`` 托管并约每秒刷新 8 次；回答结束或出现工具调用时停止
-Live，用 ``rich.markdown.Markdown`` 把整段回答定稿一次；历史内容只在 Live
-之外打印，不重绘。写工具执行前通过 :meth:`TUI.ask_confirm` 请求确认，默认
-拒绝。Ctrl+C 在空闲时退出、确认时拒绝、任务运行中调用 ``Agent.cancel()``，
-由内核在等待点产出 ``done(cancelled)``，打印“已中断当前任务。”后回到输入
-循环；``/compact`` 调用 ``Agent.compact`` 把较早历史压缩为摘要。
+两种模式由构造参数 ``screen`` 选择：``screen=None`` 时仅当 ``console.is_terminal``、
+``sys.stdin.isatty()`` 且未注入 ``read_line`` 才进入全屏客户端；否则保持逐行输入
+的行模式（管道、重定向与注入 ``read_line`` 的测试仍走原路径）。全屏模式用
+``rich.live.Live(..., screen=True)`` 全程托管布局：标题 1 行、可滚动对话区
+（ratio=1）、3 行圆角输入框与 2 行状态栏，按键由 :mod:`agent.keys` 读取，退出或
+异常时恢复终端。两种模式共用事件语义：状态栏轮次取自 ``turn``，``thinking``
+（``phase=end``）的用量显示为“本轮 token”，``done.usage`` 累加到本次会话的
+“累计 token”；写工具执行前通过 :meth:`TUI.ask_confirm` 确认，默认拒绝；运行中
+Ctrl+C 调用 ``Agent.cancel()`` 由内核产出 ``done(cancelled)``，空闲退出、确认
+拒绝；``/compact`` 调用 ``Agent.compact`` 压缩较早历史。
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import signal
+import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from types import FrameType
 from typing import Any, Literal
 
+from rich import box
+from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
+from rich.layout import Layout
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.segment import Segment, SegmentLines
 from rich.table import Table
 from rich.text import Text
 
 from agent.config import Config
 from agent.events import Event
+from agent.keys import (
+    KEY_BACKSPACE,
+    KEY_CTRL_C,
+    KEY_CTRL_D,
+    KEY_CTRL_U,
+    KEY_DELETE,
+    KEY_DOWN,
+    KEY_END,
+    KEY_ENTER,
+    KEY_ESC,
+    KEY_HOME,
+    KEY_LEFT,
+    KEY_PAGE_DOWN,
+    KEY_PAGE_UP,
+    KEY_RIGHT,
+    KEY_UP,
+    SPECIAL_KEYS,
+    read_key,
+)
 from agent.loop import Agent
 from agent.model import ModelError
 from agent.registry import ToolSpec
@@ -50,10 +77,14 @@ __all__ = [
     "banner_lines",
     "build_tool_block",
     "build_tools_table",
+    "build_welcome_lines",
     "format_arguments_summary",
     "format_confirm_message",
     "format_error_message",
+    "format_screen_status_lines",
+    "format_screen_title",
     "format_status_bar",
+    "render_input_line",
     "usage_total_tokens",
 ]
 
@@ -80,7 +111,39 @@ RESULT_INDENT = "    "
 SUCCESS_SYMBOL = "⏺"
 FAILURE_SYMBOL = "✗"
 
+CLEAR_HINT = (
+    "已清除当前会话：下一条消息将新建会话（新会话不带旧历史；数据库中的历史仍保留）。"
+)
+WELCOME_COMMANDS_HINT = (
+    "命令：/tools 工具 · /thinking 思考 · /compact 压缩 · /clear 清屏 · /exit /quit"
+)
+WELCOME_KEYS_HINT = (
+    "快捷键：Enter 发送 · Up/Down 历史 · PgUp/PgDn 滚动 · Ctrl+U 清空 · Ctrl+C 退出"
+)
+SCREEN_BUSY_INPUT_HINT = "任务运行中…（Ctrl+C 可中断）"
+SCREEN_COMPACT_INPUT_HINT = "正在压缩上下文…（请稍候）"
+SCREEN_TITLE = "AGENT 0.1.0"
+_SCREEN_SCROLL_HINT = " │ PgUp/PgDn 滚动 · Enter 发送 · Ctrl+C 退出"
+_SCREEN_SCROLL_HINT_SHORT = " │ PgUp/PgDn 滚动 · Ctrl+C 退出"
+
 _Phase = Literal["idle", "confirm", "running"]
+_ScreenState = Literal[
+    "idle",
+    "thinking",
+    "responding",
+    "calling_tool",
+    "confirming",
+    "compacting",
+]
+
+_SCREEN_STATUS_LABELS: dict[str, str] = {
+    "idle": "● 就绪",
+    "thinking": "◐ 思考中…",
+    "responding": "◐ 生成回答…",
+    "calling_tool": "◐ 调用工具 {name}…",
+    "confirming": "◒ 等待确认…",
+    "compacting": "◒ 压缩上下文…",
+}
 
 
 @dataclass
@@ -93,6 +156,24 @@ class _TurnState:
     reasoning_printed: bool = False
     answer_printed: bool = False
     pending_calls: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass(eq=False)
+class _ScreenBlock:
+    """全屏对话区的一个块；欢迎块按当前终端宽度动态生成，其余块缓存预渲染行。"""
+
+    renderable: RenderableType | None = None
+    kind: str = "block"
+    cache: list[list[Segment]] | None = None
+    cache_width: int = 0
+
+
+def _stdin_is_tty() -> bool:
+    """判断标准输入是否连接到交互终端；无 stdin 或异常时按非 TTY 处理。"""
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def banner_lines(width: int) -> list[str]:
@@ -239,15 +320,96 @@ def _coerce_elapsed_ms(value: Any) -> int:
     return max(0, int(value))
 
 
+def build_welcome_lines(width: int) -> list[Text]:
+    """构造全屏欢迎页文本行：字符画（窄宽降级）、版本行、命令与快捷键提示。"""
+    lines = [Text(line, style="bold cyan") for line in banner_lines(width)]
+    lines.append(Text(VERSION_LINE, style="dim"))
+    lines.append(Text(WELCOME_COMMANDS_HINT, style="dim"))
+    lines.append(Text(WELCOME_KEYS_HINT, style="dim"))
+    return lines
+
+
+def format_screen_title(*, model: str) -> str:
+    """格式化全屏模式顶部标题栏：产品名与当前模型。"""
+    return f"{SCREEN_TITLE} │ 模型 {model}"
+
+
+def format_screen_status_lines(
+    *,
+    state: str,
+    tool_name: str = "",
+    mode: str,
+    thinking: str,
+    model: str,
+    turn: int,
+    turn_tokens: int,
+    tokens: int,
+    width: int,
+) -> tuple[str, str]:
+    """格式化全屏模式的两行状态栏文本。
+
+    第 1 行：界面状态（就绪/思考中/生成回答/调用工具/等待确认/压缩上下文）、权限
+    模式、思考档位与模型；第 2 行：轮次、本轮 token、会话累计 token 与快捷键
+    提示。宽度不足时先省略“Enter 发送”、再省略快捷键提示，其余由渲染层截断。
+    """
+    label = _SCREEN_STATUS_LABELS.get(state, _SCREEN_STATUS_LABELS["idle"])
+    if state == "calling_tool":
+        label = label.format(name=tool_name or "?")
+    line1 = f"{label} │ 权限 {mode} │ 思考 {thinking} │ 模型 {model}"
+    core = f"轮次 {turn} │ 本轮 token {turn_tokens} │ 会话累计 token {tokens}"
+    line2 = core
+    for hint in (_SCREEN_SCROLL_HINT, _SCREEN_SCROLL_HINT_SHORT):
+        if cell_len(core + hint) <= width:
+            line2 = core + hint
+            break
+    return line1, line2
+
+
+def render_input_line(buffer: str, cursor: int, width: int) -> str:
+    """渲染输入框单行内容：``› <可视缓冲>▌``，超宽时水平滚动保持光标可见。
+
+    ``width`` 为输入框内可用列数（已扣除边框与内边距）；光标始终可见，光标右侧
+    尽量保留后续字符，返回值显示宽度不超过 ``width``。
+    """
+    cursor = max(0, min(cursor, len(buffer)))
+    available = max(1, width - 3)  # 提示符 "› " 占 2 列，光标 "▌" 占 1 列
+    before = buffer[:cursor]
+    after = buffer[cursor:]
+    after_cells = sum(cell_len(char) for char in after)
+    right_reserve = min(after_cells, available // 2)
+    left_budget = available - right_reserve
+    left_chars: list[str] = []
+    used = 0
+    for char in reversed(before):
+        char_width = cell_len(char)
+        if used + char_width > left_budget:
+            break
+        left_chars.append(char)
+        used += char_width
+    left = "".join(reversed(left_chars))
+    remaining = available - used
+    right_chars: list[str] = []
+    right_used = 0
+    for char in after:
+        char_width = cell_len(char)
+        if right_used + char_width > remaining:
+            break
+        right_chars.append(char)
+        right_used += char_width
+    return f"› {left}▌{''.join(right_chars)}"
+
+
 class TUI:
-    """基于 rich 的终端交互界面：三段布局、流式渲染、工具块、斜杠命令与取消。
+    """基于 rich 的终端交互界面：行模式与全屏客户端模式共用事件渲染与命令。
 
     依赖全部由构造方注入：``agent`` 提供事件流、工具注册表与取消/压缩接口，
     ``store`` 用于校验和恢复会话，``config`` 提供模型名与权限模式；``console``
-    与 ``read_line`` 可注入以便测试。界面本身不调用模型统计 token，轮次与用量
-    全部取自事件（``done.usage`` 只累加到本次会话累计，不推算分项）。
-    输入读取直接同步调用 ``self._read_line``，这样 SIGINT
-    处理函数与测试注入的输入脚本都能按预期工作。
+    与 ``read_line`` 可注入以便测试。``screen=None`` 时自动选择：仅当
+    ``console.is_terminal``、``sys.stdin.isatty()`` 且未注入 ``read_line`` 时进入
+    全屏客户端，否则保持行模式；``screen=True/False`` 可强制选择。界面本身不
+    调用模型统计 token，轮次与用量全部取自事件（``done.usage`` 只累加到本次
+    会话累计，不推算分项）。行模式输入直接同步调用 ``self._read_line``；全屏
+    模式用 ``key_reader``（默认 :func:`agent.keys.read_key`）读取按键。
     """
 
     def __init__(
@@ -258,14 +420,25 @@ class TUI:
         config: Config,
         console: Console | None = None,
         read_line: Callable[[str], str] | None = None,
+        screen: bool | None = None,
+        key_reader: Callable[[], str] | None = None,
     ) -> None:
-        """保存注入的依赖，并初始化界面状态与信号处理字段。"""
+        """保存注入的依赖，决定行模式或全屏模式，并初始化界面状态与信号字段。"""
         self.agent = agent
         self.store = store
         self.config = config
         self.console: Console = Console() if console is None else console
         self._read_line: Callable[[str], str] = (
             input if read_line is None else read_line
+        )
+        if screen is None:
+            self.screen_mode = bool(
+                self.console.is_terminal and _stdin_is_tty() and read_line is None
+            )
+        else:
+            self.screen_mode = screen
+        self._key_reader: Callable[[], str] = (
+            read_key if key_reader is None else key_reader
         )
         self._session_id: str | None = None
         self._total_tokens = 0
@@ -275,14 +448,30 @@ class TUI:
         self._phase: _Phase = "idle"
         self._previous_sigint: Any = None
         self._sigint_installed = False
+        # 全屏客户端模式状态：持久 Live、界面状态机、对话块与输入框编辑状态。
+        self._screen_live: Live | None = None
+        self._screen_state: _ScreenState = "idle"
+        self._calling_tool_name = ""
+        self._blocks: list[_ScreenBlock] = []
+        self._screen_stream_block: _ScreenBlock | None = None
+        self._scroll_offset = 0
+        self._input_buffer = ""
+        self._input_cursor = 0
+        self._input_history: list[str] = []
+        self._history_index: int | None = None
+        self._history_draft = ""
+        self._confirm_prompt = False
 
     async def ask_confirm(self, spec: ToolSpec, args: dict[str, Any]) -> bool:
-        """写工具执行前向用户确认：打印工具名与完整参数，仅 ``y``/``yes`` 放行。
+        """写工具执行前向用户确认：展示工具名与完整参数，仅 ``y``/``yes`` 放行。
 
-        默认拒绝：空输入、其它文本、EOF 与 Ctrl+C 都返回 False。等待输入期间
-        SIGINT 处理函数会抛出 KeyboardInterrupt，这里捕获并按拒绝处理；若 Live
-        仍在运行会先停止它，避免确认提示与流式区域叠在一起。
+        行模式打印确认消息并从 ``read_line`` 读取一行；全屏模式把确认消息作为
+        黄色提示块加入对话区，输入框显示 ``允许执行? [y/N]`` 并读取单键。默认
+        拒绝：空输入、其它按键/文本、EOF 与 Ctrl+C 都返回 False。等待输入期间
+        SIGINT 处理函数会抛出 KeyboardInterrupt，这里捕获并按拒绝处理。
         """
+        if self.screen_mode:
+            return self._screen_ask_confirm(spec, args)
         self._stop_live()
         self.console.print(
             Text(format_confirm_message(spec, args), style="bold yellow")
@@ -298,13 +487,14 @@ class TUI:
         return answer.strip().lower() in ("y", "yes")
 
     async def run(self, session_id: str | None = None) -> int:
-        """启动终端界面：校验并恢复会话，进入输入循环后返回退出码。
+        """启动终端界面：校验并恢复会话，按模式进入行输入或全屏输入循环。
 
         传入的 ``session_id`` 非空但不存在时打印错误并返回 1；否则打印字符画、
-        版本行与初始状态栏，恢复该会话已有的用户/助手消息，再循环读取输入。
-        ``/exit``、``/quit``、输入结束或空闲时 Ctrl+C 返回 0；任务运行中按
-        Ctrl+C 调用 ``Agent.cancel()``，内核产出 ``done(cancelled)`` 后打印
-        中断提示并回到输入循环。
+        版本行与初始状态栏（全屏模式在布局内展示），恢复该会话已有的用户/助手
+        消息，再循环读取输入。``/exit``、``/quit``、输入结束或空闲时 Ctrl+C
+        返回 0；任务运行中按 Ctrl+C 调用 ``Agent.cancel()``，内核产出
+        ``done(cancelled)`` 后打印中断提示并回到输入循环。全屏模式的持久 Live
+        在 ``finally`` 中停止并恢复终端。
         """
         self._install_sigint()
         self._phase = "idle"
@@ -318,17 +508,21 @@ class TUI:
             self._turn = 0
             self._turn_tokens = None
             self._state = _TurnState()
+            if self.screen_mode:
+                return await self._run_screen(restored)
             self._print_startup()
             if restored is not None:
                 self._restore_history(restored)
             return await self._input_loop()
         except KeyboardInterrupt:
-            self._print("已退出。")
+            if not self.screen_mode:
+                self._print("已退出。")
             return 0
         finally:
             self._phase = "idle"
             try:
                 self._stop_live()
+                self._stop_screen_live()
             finally:
                 self._restore_sigint()
 
@@ -360,6 +554,8 @@ class TUI:
         self._phase = "running"
         self._stop_live()
         self._state = _TurnState()
+        self._screen_stream_block = None
+        self._refresh_screen()
         agen = self.agent.run(prompt, session_id=self._session_id)
         try:
             async for event in agen:
@@ -383,6 +579,7 @@ class TUI:
         finally:
             self._stop_live()
             self._phase = "idle"
+            self._refresh_screen()
         # Ctrl+C 若恰好落在定稿打印等同步阶段，取消请求会在任务收尾后才送达；
         # 这里让出一次事件循环把它消化掉，避免泄漏到下一次任务或退出时。
         await self._drain_pending_cancel()
@@ -406,7 +603,17 @@ class TUI:
             task.uncancel()
 
     def _abort_turn(self) -> None:
-        """兜底中断后的复位：清空缓冲与待配对调用，打印中断提示与状态栏。"""
+        """兜底中断后的复位：行模式打印中断提示；全屏模式丢弃流式块并加入提示块。"""
+        if self.screen_mode:
+            self._screen_discard_stream()
+            self._state.pending_calls.clear()
+            self._turn = 0
+            self._turn_tokens = None
+            self._screen_state = "idle"
+            self._calling_tool_name = ""
+            self._append_block(Text("已中断当前任务。", style="yellow"))
+            self._refresh_screen()
+            return
         state = self._state
         state.reasoning = ""
         state.answer = ""
@@ -424,10 +631,10 @@ class TUI:
         command = parts[0].lower()
         argument = parts[1].strip() if len(parts) > 1 else ""
         if command in ("/exit", "/quit"):
-            self._print("已退出。")
+            self._emit_info("已退出。")
             return 0
         if command == "/tools":
-            self.console.print(build_tools_table(self.agent.registry.specs()))
+            self._emit_renderable(build_tools_table(self.agent.registry.specs()))
             return None
         if command == "/thinking":
             self._handle_thinking_command(argument)
@@ -438,7 +645,7 @@ class TUI:
         if command == "/clear":
             self._handle_clear_command()
             return None
-        self._print(
+        self._emit_info(
             f"未识别的命令：{line}"
             "（可用：/tools、/thinking、/compact、/clear、/exit、/quit）"
         )
@@ -447,46 +654,53 @@ class TUI:
     def _handle_thinking_command(self, argument: str) -> None:
         """执行 ``/thinking``：无参数显示当前档位，带参数切换；非法档位提示可选值。"""
         if not argument:
-            self._print(f"当前思考档位：{self.agent.thinking}")
+            self._emit_info(f"当前思考档位：{self.agent.thinking}")
             return
         try:
             self.agent.set_thinking(argument)
         except ValueError:
-            self._print_error(f"思考档位无效：{argument}（可选：low/high/max）")
+            self._emit_error_text(
+                f"错误：思考档位无效：{argument}（可选：low/high/max）"
+            )
             return
-        self._print(f"思考档位已切换为：{self.agent.thinking}")
+        self._emit_info(f"思考档位已切换为：{self.agent.thinking}")
 
     def _handle_clear_command(self) -> None:
         """执行 ``/clear``：丢弃当前会话编号与界面累计 token，不删除数据库历史。"""
-        self._session_id = None
-        self._total_tokens = 0
-        self._turn = 0
-        self._turn_tokens = None
-        self._state.pending_calls.clear()
-        self._print(
-            "已清除当前会话：下一条消息将新建会话"
-            "（新会话不带旧历史；数据库中的历史仍保留）。"
-        )
+        self._reset_session_state()
+        if self.screen_mode:
+            self._reset_view()
+            self._screen_state = "idle"
+            self._emit_info(CLEAR_HINT)
+            return
+        self._print(CLEAR_HINT)
         self._print_status()
 
     async def _handle_compact_command(self) -> None:
         """执行 ``/compact``：把较早历史压缩为摘要并保留最近一组，错误留在输入循环。"""
         if self._session_id is None:
-            self._print("当前没有可压缩的会话。")
+            self._emit_info("当前没有可压缩的会话。")
             return
+        self._screen_state = "compacting"
+        self._refresh_screen()
         try:
             summary, replaced = await self.agent.compact(self._session_id)
         except ModelError as exc:
-            error_text = format_error_message(exc.code, exc.message)
-            self.console.print(Text(error_text, style="bold red"))
+            self._emit_error_text(format_error_message(exc.code, exc.message))
             return
+        finally:
+            self._screen_state = "idle"
+            self._refresh_screen()
         if replaced == 0:
-            self._print("无需压缩：没有更早的消息。")
+            self._emit_info("无需压缩：没有更早的消息。")
             return
-        self._print(f"已把 {replaced} 条消息压缩为 {len(summary)} 字摘要")
+        self._emit_info(f"已把 {replaced} 条消息压缩为 {len(summary)} 字摘要")
 
     def _handle_event(self, event: Event) -> None:
-        """按事件类型分发渲染：思考/正文增量、工具调用、完成与错误。"""
+        """按事件类型分发渲染：行模式打印，全屏模式更新对话块与状态机。"""
+        if self.screen_mode:
+            self._screen_event(event)
+            return
         data = event.data
         if event.type == "thinking":
             self._handle_thinking(data, event.turn)
@@ -536,8 +750,8 @@ class TUI:
             "arguments": data.get("arguments"),
         }
 
-    def _render_tool_result(self, data: dict[str, Any]) -> None:
-        """收到工具结果后打印完整工具块：状态符号、参数摘要、结果摘要与耗时。"""
+    def _tool_result_rows(self, data: dict[str, Any]) -> list[Text]:
+        """从 tool_result 事件取配对参数并构造工具块行（行模式与全屏模式共用）。"""
         call_id = str(data.get("call_id", ""))
         pending = self._state.pending_calls.pop(call_id, None)
         name = str(data.get("name", ""))
@@ -549,7 +763,7 @@ class TUI:
         raw_ok = bool(data.get("ok"))
         status = str(data.get("status", "ok" if raw_ok else "error"))
         ok = raw_ok and status == "ok"
-        rows = build_tool_block(
+        return build_tool_block(
             name=name,
             arguments=arguments,
             ok=ok,
@@ -557,7 +771,10 @@ class TUI:
             output=str(data.get("output", "")),
             elapsed_ms=_coerce_elapsed_ms(data.get("elapsed_ms")),
         )
-        for row in rows:
+
+    def _render_tool_result(self, data: dict[str, Any]) -> None:
+        """收到工具结果后打印完整工具块：状态符号、参数摘要、结果摘要与耗时。"""
+        for row in self._tool_result_rows(data):
             self.console.print(row)
 
     def _handle_done(self, data: dict[str, Any]) -> None:
@@ -656,18 +873,28 @@ class TUI:
         self.console.print(Text(VERSION_LINE, style="dim"))
         self._print_status()
 
+    def _history_items(self, session_id: str) -> list[tuple[str, str]]:
+        """提取可回放的历史消息：``(user/assistant, 内容)``，跳过工具、系统与空正文。"""
+        items: list[tuple[str, str]] = []
+        for message in self.store.load_messages(session_id):
+            role = str(message.get("role", ""))
+            content = str(message.get("content") or "")
+            if role == "user":
+                items.append(("user", content))
+            elif role == "assistant" and content.strip():
+                items.append(("assistant", content))
+        return items
+
     def _restore_history(self, session_id: str) -> None:
         """回放会话历史：用户消息加 ``› `` 前缀，助手正文按 Markdown 渲染。
 
         工具消息、系统摘要与助手推理内容不显示；空正文的助手消息（例如只含
         工具调用的中间消息）跳过。
         """
-        for message in self.store.load_messages(session_id):
-            role = str(message.get("role", ""))
-            content = str(message.get("content") or "")
+        for role, content in self._history_items(session_id):
             if role == "user":
                 self._print(f"› {content}")
-            elif role == "assistant" and content.strip():
+            else:
                 self.console.print(Markdown(content))
 
     def _status_text(self) -> Text:
@@ -693,6 +920,611 @@ class TUI:
     def _print_error(self, message: str) -> None:
         """以红色打印带“错误：”前缀的错误信息。"""
         self.console.print(Text(f"错误：{message}", style="bold red"))
+
+    def _emit_info(self, text: str, *, style: str = "") -> None:
+        """输出普通提示：行模式打印一行，全屏模式加入对话区作为提示块并刷新。"""
+        if self.screen_mode:
+            self._append_block(Text(text, style=style))
+            self._refresh_screen()
+        else:
+            self._print(text, style=style)
+
+    def _emit_error_text(self, text: str) -> None:
+        """以红色输出完整错误文本（调用方已带“错误：”前缀或错误码）。"""
+        if self.screen_mode:
+            self._append_block(Text(text, style="bold red"))
+            self._refresh_screen()
+        else:
+            self.console.print(Text(text, style="bold red"))
+
+    def _emit_renderable(self, renderable: RenderableType) -> None:
+        """输出富文本块（如 /tools 表格）：行模式打印，全屏模式加入对话区。"""
+        if self.screen_mode:
+            self._append_block(renderable)
+            self._refresh_screen()
+        else:
+            self.console.print(renderable)
+
+    def _reset_session_state(self) -> None:
+        """丢弃当前会话编号、轮次、本轮/累计 token 与待配对调用（不删数据库）。"""
+        self._session_id = None
+        self._total_tokens = 0
+        self._turn = 0
+        self._turn_tokens = None
+        self._state.pending_calls.clear()
+
+    # ------------------------------------------------------------------
+    # 全屏客户端模式：对话块、视口渲染与布局
+    # ------------------------------------------------------------------
+
+    def _reset_view(self) -> None:
+        """把对话区重置为欢迎页并回到最底部（/clear 与全屏启动共用）。"""
+        self._blocks = [_ScreenBlock(kind="welcome")]
+        if self.config.mode == "full":
+            # 全屏备用屏幕会遮住 __main__ 启动时的 stderr 警告，这里在欢迎页后保留
+            # 一条同等含义的提示，保证 full 权限在界面内始终可见。
+            self._blocks.append(
+                _ScreenBlock(
+                    renderable=Text(
+                        "[警告] 权限模式 full：已取消工作区路径与 Shell 白名单限制，"
+                        "模型可访问本机任意路径，请谨慎使用。",
+                        style="bold yellow",
+                    )
+                )
+            )
+        self._screen_stream_block = None
+        self._scroll_offset = 0
+
+    def _append_block(self, renderable: RenderableType) -> _ScreenBlock:
+        """向全屏对话区追加一个块（不立即刷新）；返回块对象以便流式更新。"""
+        block = _ScreenBlock(renderable=renderable)
+        self._blocks.append(block)
+        return block
+
+    def _block_lines(self, block: _ScreenBlock, width: int) -> list[list[Segment]]:
+        """返回一个块在当前宽度下的预渲染行；宽度未变时复用缓存。"""
+        if block.cache is not None and block.cache_width == width:
+            return block.cache
+        if block.kind == "welcome":
+            renderable: RenderableType = Group(*build_welcome_lines(width))
+        elif block.renderable is not None:
+            renderable = block.renderable
+        else:
+            renderable = Text("")
+        options = self.console.options.update_width(width)
+        lines = self.console.render_lines(renderable, options, pad=False)
+        block.cache = lines
+        block.cache_width = width
+        return lines
+
+    def _all_lines(self) -> list[list[Segment]]:
+        """拼出全部对话行（块间空一行）；只做列表拼接，已缓存块不重渲染。"""
+        width = self.console.width
+        lines: list[list[Segment]] = []
+        for index, block in enumerate(self._blocks):
+            if index:
+                lines.append([])
+            lines.extend(self._block_lines(block, width))
+        return lines
+
+    def _viewport_height(self) -> int:
+        """对话区可视行数：总高减去标题 1 行、输入框 3 行与状态栏 2 行，至少 1。"""
+        return max(1, self.console.height - 1 - 3 - 2)
+
+    def _visible_lines(self) -> list[list[Segment]]:
+        """按滚动偏移截取可见行：距底部 ``_scroll_offset`` 行，最多一屏。"""
+        lines = self._all_lines()
+        height = self._viewport_height()
+        max_offset = max(0, len(lines) - height)
+        offset = max(0, min(self._scroll_offset, max_offset))
+        end = len(lines) - offset
+        start = max(0, end - height)
+        return lines[start:end]
+
+    def _input_inner_width(self) -> int:
+        """输入框内可显示列数：终端宽度减去圆角边框 2 列与左右内边距 2 列。"""
+        return max(1, self.console.width - 4)
+
+    def _render_title(self) -> Text:
+        """顶部 1 行标题栏：AGENT 版本与模型名。"""
+        return Text(
+            format_screen_title(model=self.config.model),
+            style="bold",
+            no_wrap=True,
+            overflow="ellipsis",
+        )
+
+    def _render_viewport(self) -> SegmentLines:
+        """对话区视口：只渲染当前可见行（已完成块的行片段来自缓存）。"""
+        return SegmentLines(self._visible_lines(), new_lines=True)
+
+    def _render_input(self) -> Panel:
+        """底部 3 行圆角输入框：确认提示、任务运行中提示或输入编辑行。"""
+        content: Text
+        if self._confirm_prompt:
+            content = Text(
+                f"{CONFIRM_PROMPT}▌",
+                style="bold yellow",
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            border = "yellow"
+        elif self._phase == "running":
+            content = Text(
+                SCREEN_BUSY_INPUT_HINT,
+                style="dim",
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            border = "dim"
+        elif self._screen_state == "compacting":
+            content = Text(
+                SCREEN_COMPACT_INPUT_HINT,
+                style="dim",
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            border = "dim"
+        else:
+            line = render_input_line(
+                self._input_buffer,
+                self._input_cursor,
+                self._input_inner_width(),
+            )
+            content = Text(line, no_wrap=True, overflow="ellipsis")
+            border = "cyan"
+        return Panel(
+            content,
+            box=box.ROUNDED,
+            height=3,
+            padding=(0, 1),
+            border_style=border,
+        )
+
+    def _render_status(self) -> Group:
+        """输入框下方 2 行状态栏：状态/权限/思考/模型与轮次/token/快捷键。"""
+        line1, line2 = format_screen_status_lines(
+            state=self._screen_state,
+            tool_name=self._calling_tool_name,
+            mode=self.config.mode,
+            thinking=self.agent.thinking,
+            model=self.config.model,
+            turn=self._turn,
+            turn_tokens=self._turn_tokens if self._turn_tokens is not None else 0,
+            tokens=self._total_tokens,
+            width=self.console.width,
+        )
+        return Group(
+            Text(line1, style="bold", no_wrap=True, overflow="ellipsis"),
+            Text(line2, no_wrap=True, overflow="ellipsis"),
+        )
+
+    def _render_screen(self) -> Layout:
+        """构造全屏布局：标题 1 行、对话区 ratio=1、输入框 3 行、状态栏 2 行。"""
+        layout = Layout()
+        layout.split_column(
+            Layout(self._render_title(), name="title", size=1),
+            Layout(self._render_viewport(), name="conversation", ratio=1),
+            Layout(self._render_input(), name="input", size=3),
+            Layout(self._render_status(), name="status", size=2),
+        )
+        return layout
+
+    def render_screen_text(self) -> str:
+        """把当前全屏画面渲染为无样式纯文本快照（测试与调试用，不写真实终端）。"""
+        buffer = io.StringIO()
+        console = Console(
+            file=buffer,
+            force_terminal=False,
+            width=self.console.width,
+            height=self.console.height,
+            color_system=None,
+            legacy_windows=False,
+        )
+        console.print(self._render_screen())
+        return buffer.getvalue()
+
+    def _refresh_screen(self) -> None:
+        """立即刷新全屏 Live 画面（行模式或 Live 未启动时为空操作）。"""
+        live = self._screen_live
+        if live is not None:
+            live.refresh()
+
+    def _stop_screen_live(self) -> None:
+        """停止全屏 Live 并兜底恢复终端（可见光标、离开备用屏幕）。"""
+        live = self._screen_live
+        self._screen_live = None
+        if live is None:
+            return
+        try:
+            live.stop()
+        finally:
+            with contextlib.suppress(Exception):
+                self.console.show_cursor(True)
+            with contextlib.suppress(Exception):
+                self.console.set_alt_screen(False)
+
+    def _restore_history_screen(self, session_id: str) -> None:
+        """全屏模式回放会话历史：用户/助手文本作为对话块，跳过工具与系统消息。"""
+        for role, content in self._history_items(session_id):
+            if role == "user":
+                self._append_block(Text(f"› {content}", style="bold"))
+            else:
+                self._append_block(Markdown(content))
+
+    # ------------------------------------------------------------------
+    # 全屏客户端模式：输入编辑、历史、滚动与按键分发
+    # ------------------------------------------------------------------
+
+    def _reset_history_browse(self) -> None:
+        """退出历史浏览状态（继续编辑或提交后调用）。"""
+        self._history_index = None
+        self._history_draft = ""
+
+    def _history_prev(self) -> None:
+        """Up：取回更早的提交历史；首次进入时暂存当前输入草稿。"""
+        if not self._input_history:
+            return
+        if self._history_index is None:
+            self._history_draft = self._input_buffer
+            self._history_index = len(self._input_history) - 1
+        elif self._history_index > 0:
+            self._history_index -= 1
+        if self._history_index is not None:
+            self._input_buffer = self._input_history[self._history_index]
+            self._input_cursor = len(self._input_buffer)
+
+    def _history_next(self) -> None:
+        """Down：取回较新的提交历史；越过最新一条后恢复进入浏览前的草稿。"""
+        if self._history_index is None:
+            return
+        if self._history_index < len(self._input_history) - 1:
+            self._history_index += 1
+            self._input_buffer = self._input_history[self._history_index]
+        else:
+            self._history_index = None
+            self._input_buffer = self._history_draft
+            self._history_draft = ""
+        self._input_cursor = len(self._input_buffer)
+
+    def _screen_insert(self, text: str) -> None:
+        """在光标处插入文本并后移光标，同时退出历史浏览。"""
+        cursor = self._input_cursor
+        self._input_buffer = (
+            self._input_buffer[:cursor] + text + self._input_buffer[cursor:]
+        )
+        self._input_cursor = cursor + len(text)
+        self._reset_history_browse()
+
+    def _screen_backspace(self) -> None:
+        """删除光标前一个字符；光标在行首时为空操作。"""
+        cursor = self._input_cursor
+        if cursor <= 0:
+            return
+        self._input_buffer = (
+            self._input_buffer[: cursor - 1] + self._input_buffer[cursor:]
+        )
+        self._input_cursor = cursor - 1
+        self._reset_history_browse()
+
+    def _screen_delete(self) -> None:
+        """删除光标处字符；光标在行尾时为空操作。"""
+        cursor = self._input_cursor
+        if cursor >= len(self._input_buffer):
+            return
+        self._input_buffer = (
+            self._input_buffer[:cursor] + self._input_buffer[cursor + 1 :]
+        )
+        self._reset_history_browse()
+
+    def _scroll_by_page(self, direction: int) -> None:
+        """按一页滚动对话区（direction=1 上滚，-1 下滚），并限制在有效范围内。"""
+        total = len(self._all_lines())
+        height = self._viewport_height()
+        max_offset = max(0, total - height)
+        page = max(1, height)
+        target = self._scroll_offset + direction * page
+        self._scroll_offset = max(0, min(max_offset, target))
+
+    async def _screen_submit(self) -> int | None:
+        """提交输入框内容：空白忽略；记录历史、清空输入、回底，再分发命令或任务。"""
+        raw = self._input_buffer
+        stripped = raw.strip()
+        if not stripped:
+            self._input_buffer = ""
+            self._input_cursor = 0
+            self._reset_history_browse()
+            self._refresh_screen()
+            return None
+        self._input_history.append(stripped)
+        self._reset_history_browse()
+        self._input_buffer = ""
+        self._input_cursor = 0
+        self._scroll_offset = 0
+        self._refresh_screen()
+        if stripped.startswith("/"):
+            return await self._handle_command(stripped)
+        self._append_block(Text(f"› {stripped}", style="bold"))
+        self._refresh_screen()
+        await self._run_task(stripped)
+        self._scroll_offset = 0
+        self._refresh_screen()
+        return None
+
+    async def _handle_screen_key(self, key: str) -> int | None:
+        """处理一个按键 token：编辑输入、提交、滚动或退出；返回退出码或 None。"""
+        if key == "":
+            return None
+        if key == KEY_ENTER:
+            exit_code = await self._screen_submit()
+            self._refresh_screen()
+            return exit_code
+        if key == KEY_CTRL_C:
+            return 0
+        if key == KEY_CTRL_D:
+            if not self._input_buffer:
+                return 0
+            self._refresh_screen()
+            return None
+        if key == KEY_UP:
+            self._history_prev()
+        elif key == KEY_DOWN:
+            self._history_next()
+        elif key == KEY_LEFT:
+            self._input_cursor = max(0, self._input_cursor - 1)
+        elif key == KEY_RIGHT:
+            self._input_cursor = min(len(self._input_buffer), self._input_cursor + 1)
+        elif key == KEY_HOME:
+            self._input_cursor = 0
+        elif key == KEY_END:
+            self._input_cursor = len(self._input_buffer)
+        elif key == KEY_BACKSPACE:
+            self._screen_backspace()
+        elif key == KEY_DELETE:
+            self._screen_delete()
+        elif key == KEY_CTRL_U:
+            self._input_buffer = ""
+            self._input_cursor = 0
+            self._reset_history_browse()
+        elif key == KEY_PAGE_UP:
+            self._scroll_by_page(1)
+        elif key == KEY_PAGE_DOWN:
+            self._scroll_by_page(-1)
+        elif key in SPECIAL_KEYS or key == KEY_ESC:
+            pass
+        else:
+            self._screen_insert(key)
+        self._refresh_screen()
+        return None
+
+    def _init_screen_session(self, restored: str | None) -> None:
+        """初始化全屏视图（欢迎页 + 历史回放）、输入缓冲与界面状态机。"""
+        self._reset_session_state()
+        self._state = _TurnState()
+        self._session_id = restored
+        self._screen_state = "idle"
+        self._calling_tool_name = ""
+        self._scroll_offset = 0
+        self._input_buffer = ""
+        self._input_cursor = 0
+        self._history_index = None
+        self._history_draft = ""
+        self._confirm_prompt = False
+        self._reset_view()
+        if restored is not None:
+            self._restore_history_screen(restored)
+
+    async def _run_screen(self, restored: str | None) -> int:
+        """进入全屏客户端模式：初始化视图与持久 Live，运行按键循环，退出恢复终端。"""
+        self._init_screen_session(restored)
+        live = Live(
+            self._render_screen(),
+            console=self.console,
+            screen=True,
+            refresh_per_second=LIVE_REFRESH_PER_SECOND,
+            auto_refresh=True,
+            redirect_stdout=False,
+            redirect_stderr=False,
+            get_renderable=self._render_screen,
+        )
+        self._screen_live = live
+        try:
+            live.start(refresh=True)
+            return await self._screen_input_loop()
+        finally:
+            self._stop_screen_live()
+
+    async def _screen_input_loop(self) -> int:
+        """全屏输入循环：逐键读取并分发；EOF、Ctrl+C 或 Ctrl+D 空行返回 0。"""
+        while True:
+            self._phase = "idle"
+            try:
+                key = self._key_reader()
+            except EOFError:
+                return 0
+            except KeyboardInterrupt:
+                return 0
+            exit_code = await self._handle_screen_key(key)
+            if exit_code is not None:
+                return exit_code
+
+    # ------------------------------------------------------------------
+    # 全屏客户端模式：事件渲染、状态机与确认
+    # ------------------------------------------------------------------
+
+    def _screen_event(self, event: Event) -> None:
+        """全屏模式事件渲染：更新流式块、工具块、提示块与界面状态机。"""
+        data = event.data
+        if event.type == "thinking":
+            self._screen_thinking(data, event.turn)
+        elif event.type == "message":
+            self._state.answer += str(data.get("delta", ""))
+            self._screen_state = "responding"
+            self._screen_sync_stream()
+            self._refresh_screen()
+        elif event.type == "tool_call":
+            self._screen_tool_call(data)
+        elif event.type == "tool_result":
+            self._screen_tool_result(data)
+        elif event.type == "done":
+            self._screen_done(data)
+        elif event.type == "error":
+            self._screen_error(data)
+
+    def _screen_thinking(self, data: dict[str, Any], turn: int) -> None:
+        """全屏模式处理 thinking 事件：开始新一轮、推理增量、记录本轮用量。"""
+        phase = str(data.get("phase", ""))
+        if phase == "start":
+            self._screen_begin_turn(turn)
+        elif phase == "delta":
+            self._state.reasoning += str(data.get("delta", ""))
+            self._screen_sync_stream()
+            self._refresh_screen()
+        elif phase == "end":
+            self._turn_tokens = usage_total_tokens(data.get("usage"))
+            self._refresh_screen()
+
+    def _screen_begin_turn(self, turn: int) -> None:
+        """全屏模式新一轮开始：定稿上一轮残余流式块、清空缓冲并置思考状态。"""
+        self._screen_finalize_stream()
+        state = self._state
+        state.reasoning = ""
+        state.answer = ""
+        state.reasoning_printed = False
+        state.answer_printed = False
+        self._turn = turn
+        self._turn_tokens = None
+        self._screen_state = "thinking"
+        self._calling_tool_name = ""
+        self._refresh_screen()
+
+    def _screen_sync_stream(self) -> None:
+        """创建或更新当前流式块（推理 dim + 正文纯文本），使其缓存失效。"""
+        block = self._screen_stream_block
+        if block is None:
+            block = _ScreenBlock()
+            self._blocks.append(block)
+            self._screen_stream_block = block
+        block.renderable = self._screen_stream_renderable()
+        block.cache = None
+        block.cache_width = 0
+
+    def _screen_stream_renderable(self) -> RenderableType:
+        """构造流式阶段块内容：思考 dim、正文纯文本；尚无内容时提示思考中。"""
+        state = self._state
+        parts: list[RenderableType] = []
+        if state.reasoning:
+            parts.append(Text(f"思考：{state.reasoning}", style="dim"))
+        if state.answer:
+            parts.append(Text(state.answer))
+        if not parts:
+            return Text("思考中…", style="dim")
+        if len(parts) == 1:
+            return parts[0]
+        return Group(*parts)
+
+    def _screen_finalize_stream(self) -> None:
+        """把流式块定稿：推理保持 dim、正文改为 Markdown；空内容块直接移除。"""
+        block = self._screen_stream_block
+        if block is None:
+            return
+        self._screen_stream_block = None
+        state = self._state
+        if not state.reasoning.strip() and not state.answer.strip():
+            self._blocks = [item for item in self._blocks if item is not block]
+            return
+        parts: list[RenderableType] = []
+        if state.reasoning.strip():
+            parts.append(Text(f"思考：{state.reasoning}", style="dim"))
+        if state.answer.strip():
+            parts.append(Markdown(state.answer))
+        block.renderable = parts[0] if len(parts) == 1 else Group(*parts)
+        block.cache = None
+        block.cache_width = 0
+
+    def _screen_discard_stream(self) -> None:
+        """丢弃尚未定稿的流式块与缓冲（出错或兜底中断时使用）。"""
+        block = self._screen_stream_block
+        self._screen_stream_block = None
+        if block is not None:
+            self._blocks = [item for item in self._blocks if item is not block]
+        self._state.reasoning = ""
+        self._state.answer = ""
+
+    def _screen_tool_call(self, data: dict[str, Any]) -> None:
+        """全屏模式处理 tool_call：定稿当前回答、记录待配对调用并置调用工具状态。"""
+        self._screen_finalize_stream()
+        call_id = str(data.get("call_id", ""))
+        name = str(data.get("name", ""))
+        self._state.pending_calls[call_id] = {
+            "name": name,
+            "arguments": data.get("arguments"),
+        }
+        self._screen_state = "calling_tool"
+        self._calling_tool_name = name
+        self._refresh_screen()
+
+    def _screen_tool_result(self, data: dict[str, Any]) -> None:
+        """全屏模式处理 tool_result：整块加入工具调用块，随后回到就绪状态。"""
+        self._append_block(Group(*self._tool_result_rows(data)))
+        if self._screen_state == "calling_tool":
+            self._screen_state = "idle"
+            self._calling_tool_name = ""
+        self._refresh_screen()
+
+    def _screen_done(self, data: dict[str, Any]) -> None:
+        """全屏模式处理 done：定稿流式块、按原因追加提示块、累加 token 并清轮次。"""
+        self._screen_finalize_stream()
+        raw_reason = data.get("reason")
+        reason = raw_reason if isinstance(raw_reason, str) else ""
+        if reason == "cancelled":
+            self._append_block(Text("已中断当前任务。", style="yellow"))
+        elif reason and reason != "completed":
+            self._append_block(Text(f"任务结束：{reason}。", style="yellow"))
+        total = usage_total_tokens(data.get("usage"))
+        if total is not None:
+            self._total_tokens += total
+        self._turn = 0
+        self._turn_tokens = None
+        self._state.pending_calls.clear()
+        self._screen_state = "idle"
+        self._calling_tool_name = ""
+        self._refresh_screen()
+
+    def _screen_error(self, data: dict[str, Any]) -> None:
+        """全屏模式处理 error：丢弃未定稿流式块，追加红色错误块并回到就绪状态。"""
+        self._screen_discard_stream()
+        code = str(data.get("code", "internal_error"))
+        message = str(data.get("message", ""))
+        self._append_block(Text(format_error_message(code, message), style="bold red"))
+        self._state.pending_calls.clear()
+        self._turn = 0
+        self._turn_tokens = None
+        self._screen_state = "idle"
+        self._calling_tool_name = ""
+        self._refresh_screen()
+
+    def _screen_ask_confirm(self, spec: ToolSpec, args: dict[str, Any]) -> bool:
+        """全屏模式确认：黄色提示块 + 输入框 ``允许执行? [y/N]``，单键 y/Y 放行。"""
+        self._append_block(
+            Text(format_confirm_message(spec, args), style="bold yellow")
+        )
+        previous_phase = self._phase
+        self._phase = "confirm"
+        self._confirm_prompt = True
+        self._screen_state = "confirming"
+        self._refresh_screen()
+        try:
+            key = self._key_reader()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        finally:
+            self._confirm_prompt = False
+            self._phase = previous_phase
+            self._screen_state = "idle"
+            self._calling_tool_name = ""
+            self._refresh_screen()
+        return key.strip().lower() in ("y", "yes")
 
     def _handle_sigint(self, signum: int, frame: FrameType | None) -> None:
         """SIGINT 处理：运行中调用 ``Agent.cancel()`` 请求取消。
