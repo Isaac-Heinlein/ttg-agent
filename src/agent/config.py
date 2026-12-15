@@ -1,0 +1,122 @@
+"""配置读取：解析 .env 与环境变量，生成运行配置。"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+THINKING_LEVELS: tuple[str, ...] = ("low", "high", "max")
+MODE_VALUES: tuple[str, ...] = ("read-only", "workspace", "full")
+DEFAULT_THINKING = "high"
+DEFAULT_MODE = "workspace"
+DEFAULT_WORKSPACE = "workspace"
+DEFAULT_ENV_FILE = Path(".env")
+
+_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class ConfigError(Exception):
+    """配置取值错误（例如非法的思考档位或权限模式）。"""
+
+
+@dataclass(frozen=True)
+class Config:
+    """运行所需配置；API Key 只保存在内存中，不写入日志或数据库。"""
+
+    model: str
+    base_url: str
+    api_key: str
+    thinking: str = DEFAULT_THINKING
+    mode: str = DEFAULT_MODE
+    workspace: Path = Path(DEFAULT_WORKSPACE)
+
+
+def _parse_value(raw_value: str) -> str:
+    """解析 .env 中一个值：去掉引号与未加引号时的行内注释。"""
+    value = raw_value.strip()
+    if value[:1] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end]
+    for index, char in enumerate(value):
+        if char == "#" and index > 0 and value[index - 1].isspace():
+            return value[:index].rstrip()
+    return value
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    """解析 .env 文本，支持空行、# 注释、KEY=VALUE、可选引号与 export 前缀。"""
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if _KEY_PATTERN.fullmatch(key) is None:
+            continue
+        values[key] = _parse_value(raw_value)
+    return values
+
+
+def load_config(
+    env_file: Path | str | None = DEFAULT_ENV_FILE,
+    *,
+    environ: Mapping[str, str] | None = None,
+    thinking: str | None = None,
+) -> Config:
+    """读取配置：环境变量优先于 .env，thinking 参数优先于两者。
+
+    缺少 MODEL / BASE_URL / API_KEY 时返回空字符串，由 Agent.run 统一报
+    config_error；非法的 THINKING / MODE 取值抛出 ConfigError。
+    """
+    env = os.environ if environ is None else environ
+    file_values: dict[str, str] = {}
+    if env_file is not None:
+        path = Path(env_file)
+        if path.is_file():
+            file_values = parse_dotenv(path.read_text(encoding="utf-8"))
+
+    def raw(name: str, default: str = "") -> str:
+        if name in env:
+            return env[name]
+        return file_values.get(name, default)
+
+    if thinking is not None:
+        selected_thinking = thinking.strip()
+    else:
+        selected_thinking = (
+            raw("THINKING", DEFAULT_THINKING) or DEFAULT_THINKING
+        ).strip()
+    if selected_thinking not in THINKING_LEVELS:
+        raise ConfigError(
+            f"THINKING 取值无效：{selected_thinking!r}（可选：low/high/max）"
+        )
+
+    selected_mode = (raw("MODE", DEFAULT_MODE) or DEFAULT_MODE).strip()
+    if selected_mode not in MODE_VALUES:
+        raise ConfigError(
+            f"MODE 取值无效：{selected_mode!r}（可选：read-only/workspace/full）"
+        )
+
+    raw_workspace = (raw("WORKSPACE", DEFAULT_WORKSPACE) or DEFAULT_WORKSPACE).strip()
+    workspace = Path(raw_workspace).expanduser()
+    if not workspace.is_absolute():
+        workspace = (Path.cwd() / workspace).resolve()
+
+    return Config(
+        model=raw("MODEL").strip(),
+        base_url=raw("BASE_URL").strip(),
+        api_key=raw("API_KEY").strip(),
+        thinking=selected_thinking,
+        mode=selected_mode,
+        workspace=workspace,
+    )

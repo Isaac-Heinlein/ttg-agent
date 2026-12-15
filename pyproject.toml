@@ -1,0 +1,60 @@
+[project]
+name = "agent-platform"
+version = "0.1.0"
+description = "最小可用的通用智能体平台"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "openai>=3.69.1",
+    "rich>=15.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.7",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "agent"
+
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "D", "SIM", "RUF"]
+# 中文 docstring 用中文标点，忽略 D400/D415；
+# RUF001/RUF002/RUF003 会把中文全角标点判为易混字符，按项目内一致优先忽略
+ignore = ["D203", "D213", "D400", "D415", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
+files = ["src", "tests"]
+warn_unused_configs = true
+show_error_codes = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+# pytest-asyncio 1.5 要求显式声明异步 fixture 的事件循环作用域，避免未来默认行为变化
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra"
