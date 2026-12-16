@@ -10,8 +10,9 @@
 - **P3 已完成（2026-12-15，commit `14f2eaa`）**：`max_turns`（0/1/8 语义）、空响应重试、重复调用（第 3 次拒绝/第 4 次 `loop_detected`）、无进展、120 秒总时长、`Agent.cancel()` 与收尾配对、历史窗口 24000 字符裁剪、`/compact`（`Agent.compact`/`ModelAdapter.complete`/`replace_messages`）、`MAX_TURNS` 配置、setting 七项；未提供工具不执行；`length` 截断的工具调用一律拦截；底层 SDK 流显式关闭。
 - **P4 预实验已完成（2026-12-15）**：新增 30 个固定任务与独立评分器（`tests/experiment_tasks.py`）、运行器（`experiments/run_experiments.py`，支持 `--list`/`--dry-run`/`--pre`/`--tasks`/`--groups`/`--budget-cny`/`--out`）；5 任务×3 组真实预实验 15 次：A 1/5、B 4/5、C 5/5，平均 total token 1926.4，费用估算 **¥0.0355**，结果见 `experiments/results/pre_20261215_201704.json`。F01–F20、性能测试、90 次全量**未运行**（用户明确要求不跑满 90 次，费用敏感）。
 - **TUI 全屏客户端化修订已完成（2026-12-15，commit `270609e`）**：真实终端自动进入全屏模式（`Live(screen=True)`）：顶部标题、中间可滚动对话区、底部固定圆角输入框、输入框下两行状态栏（就绪/思考中/生成回答/调用工具/等待确认/压缩上下文 + 权限/思考/模型 + 轮次/本轮与累计 token）；支持输入编辑、提交历史、PageUp/PageDown 滚动、单键确认 y/n、Ctrl+C 取消/退出、`/tools` `/thinking` `/compact` `/clear` `/exit`；新增 `src/agent/keys.py`（Windows `msvcrt` / POSIX termios 原始按键）。非 TTY/重定向/注入 `read_line` 自动回退原行模式；full 权限警告在全屏欢迎页也显示。
-- 测试 **1004 项通过**（核心 690 + P4 实验设施 234 + TUI 全屏修订 80）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
-- 下一步：等待用户决定是否在预算内运行 F01–F20/性能测试；90 次全量默认不跑；补第六章表6/表7/图10、摘要、附录 A、附表与 Word 排版。
+- **单页 Web 界面已完成（2026-12-15）**：`src/agent/web.py` 用标准库 `ThreadingHTTPServer` 提供静态页、会话接口、`/api/chat` SSE 与写前确认；`web/` 下为不引框架的 HTML/CSS/JS，含会话列表、流式思考、工具卡片、确认弹窗与斜杠命令。**2026-12-16 视觉定稿 AALTO 主题**：电紫 `#593EFF` × 粉 `#FFCDD8` 双色、Anton/Space Mono/Inter 三声部、反转归属、直角纪律（规格见 workspace `毕业设计/AI交接资料/Web-AALTO-设计规格.md`）。`uv run python -m agent --web` 启动，默认 `127.0.0.1:8765`；不暴露 API Key，`--yes` 可跳过确认。
+- 测试 **1008 项通过**（核心 690 + P4 实验设施 234 + TUI 全屏修订 80 + Web 4）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
+- 下一步：补齐附录核心代码、Word 排版；真实 API 测试（F01–F20/性能/90 次全量）未经用户同意不运行。
 - P1 验收记录：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-验收记录.md`
 - P1 独立评审报告：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-评审报告.md`（PASS WITH ISSUES：0 blocker / 0 major / 3 minor，已处理）
 - P2a 验收记录：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P2a-验收记录.md`
@@ -56,6 +57,8 @@ uv run python -m agent "用 calculator 计算 123*456，然后告诉我结果" -
 uv run python -m agent "读取 workspace 下的 notes.txt 并总结" --mode workspace --yes
 uv run python -m agent "继续分析上一步的结果" --session <会话编号>
 uv run python -m agent                      # 进入交互式 TUI
+uv run python -m agent --web                # 启动单页 Web 界面（默认 127.0.0.1:8765）
+uv run python -m agent --web --port 9000 --no-open
 uv run python -m agent --session <会话编号>  # 恢复会话进入 TUI
 uv run python -m agent --list
 uv run python -m agent --show <会话编号>
@@ -76,4 +79,4 @@ uv run python experiments/run_experiments.py --pre --budget-cny 0.5
 
 ## 论文
 
-P1、P2a、P2b、P3 相关论文内容已同步（2026-12-15，见 `会话交接.md` 与详细规格 12.2）；第六章表6/表7仍待 P4 实测，不编造。
+论文已按学校模板整理，内容提要、关键词、附表1已写，第六章按实际测试与预实验数据填写；学校模板没有附录 A/B，附录合并为单个“附录”（核心代码待写、部署说明已写）。详见 `会话交接.md`。

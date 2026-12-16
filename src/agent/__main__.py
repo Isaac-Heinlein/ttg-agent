@@ -70,6 +70,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过写前确认（仅建议测试/实验使用）",
     )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="启动单页 Web 界面（默认只监听本机）",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Web 界面监听地址，默认 127.0.0.1",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Web 界面端口，默认 8765",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="启动 Web 界面后不自动打开浏览器",
+    )
     query = parser.add_mutually_exclusive_group()
     query.add_argument(
         "--list",
@@ -476,10 +497,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.thinking is not None
             or args.mode is not None
             or args.yes
+            or args.web
         ):
             parser.error(
                 "--list / --show 不能与任务文本、--session、"
-                "--thinking、--mode、--yes 同用"
+                "--thinking、--mode、--yes、--web 同用"
             )
         if args.list_sessions:
             return _handle_list()
@@ -492,6 +514,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_error("config_error", str(exc))
         return 1
     try:
+        if args.web:
+            if args.prompt is not None or args.session is not None:
+                parser.error("--web 不能与任务文本、--session 同用")
+            from agent.web import serve_web
+
+            return serve_web(
+                config,
+                yes=args.yes,
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_open,
+            )
         if args.prompt is None:
             return asyncio.run(
                 _run_interactive(config, session_id=args.session, yes=args.yes)

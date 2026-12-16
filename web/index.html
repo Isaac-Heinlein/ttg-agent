@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Agent · 通用智能体平台</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23593EFF'/%3E%3Ctext x='32' y='48' font-family='Impact,sans-serif' font-size='44' fill='%23FFCDD8' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&family=Noto+Sans+SC:wght@400;500;700;900&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar" id="sidebar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <path d="M7 24 12.5 8h7L25 24h-4.2l-1.3-4.1h-7L11.2 24H7Zm6.6-7.6h4.8L16 10.2l-2.4 6.2Z" fill="currentColor" />
+              <circle cx="25" cy="7" r="2.4" fill="url(#brandGradient)" />
+              <defs>
+                <linearGradient id="brandGradient" x1="22" y1="4" x2="28" y2="10" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#8fb0ff" />
+                  <stop offset="1" stop-color="#a88bff" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">Agent</span>
+            <span class="brand-sub">通用智能体平台</span>
+          </div>
+          <button class="icon-btn new-chat" id="newChatBtn" title="新建会话" aria-label="新建会话">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+            <circle cx="11" cy="11" r="6.5" />
+            <path d="m16 16 4 4" />
+          </svg>
+          <input id="sessionSearch" type="search" placeholder="搜索会话" autocomplete="off" />
+        </div>
+
+        <div class="section-head">
+          <span>最近会话</span>
+          <span class="count" id="sessionCount">0</span>
+        </div>
+        <div class="session-list" id="sessionList"></div>
+
+        <div class="sidebar-footer">
+          <div class="model-card">
+            <div class="model-orb"><span></span></div>
+            <div class="model-info">
+              <div class="model-name" id="modelName">deepseek-flash</div>
+              <div class="model-meta"><span id="modeLabel">workspace</span><i></i><span id="thinkingLabel">high</span></div>
+            </div>
+            <span class="online-dot" title="本地服务已连接"></span>
+          </div>
+          <p class="sidebar-note">本地运行 · 会话保存在 SQLite</p>
+        </div>
+      </aside>
+
+      <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+      <main class="main">
+        <header class="topbar">
+          <button class="icon-btn mobile-menu" id="menuBtn" aria-label="打开侧栏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+          <div class="topbar-left">
+            <div class="session-title" id="sessionTitle">新对话</div>
+            <div class="session-badge" id="sessionBadge">未开始</div>
+          </div>
+          <div class="topbar-right">
+            <button class="model-switch" id="modelSwitchBtn" type="button" title="切换模型">
+              <span class="model-switch-label">模型</span>
+              <span id="topbarModel">deepseek-flash</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m7 10 5 5 5-5" />
+              </svg>
+            </button>
+            <div class="status-pill" id="statusPill" data-state="idle">
+              <span class="status-dot"></span>
+              <span id="statusText">就绪</span>
+            </div>
+          </div>
+        </header>
+
+        <section class="messages" id="messages" aria-live="polite">
+          <div class="welcome" id="welcome">
+            <div class="welcome-glow"></div>
+            <div class="welcome-logo" aria-hidden="true">
+              <svg viewBox="0 0 64 64" fill="none">
+                <rect x="1" y="1" width="62" height="62" rx="18" fill="url(#wGradient)" fill-opacity=".16" stroke="url(#wGradient)" stroke-opacity=".35" />
+                <path d="M18 44 27 18h10l9 26h-7l-2-6H27l-2 6h-7Zm11-12h6l-3-10-3 10Z" fill="url(#wGradient)" />
+                <circle cx="49" cy="16" r="4" fill="#a88bff" />
+                <defs>
+                  <linearGradient id="wGradient" x1="12" y1="12" x2="54" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#a8c2ff" />
+                    <stop offset="1" stop-color="#8b7bff" />
+                  </linearGradient>
+                </defs>
+              </svg>
+            </div>
+            <div class="kicker">MINIMAL AGENT PLATFORM</div>
+            <h1>今天想让智能体<br /><span class="gradient-text">做什么？</span></h1>
+            <p class="welcome-sub">
+              一个主循环、七个工具、一套事件协议。模型自己决定是否调用工具、调用几轮，思考、行动与结果都在这里可见。
+            </p>
+            <div class="suggestions">
+              <button class="suggestion" data-prompt="用计算器算一下 (123+456)*78">
+                <span class="sug-icon">∑</span>
+                <span class="sug-text"><strong>做一次计算</strong><small>(123+456)*78</small></span>
+              </button>
+              <button class="suggestion" data-prompt="读取 notes.txt，告诉我里面一共几行、负责人是谁">
+                <span class="sug-icon">▤</span>
+                <span class="sug-text"><strong>读取工作区文件</strong><small>notes.txt 行数与负责人</small></span>
+              </button>
+              <button class="suggestion" data-prompt="查询 demo.db 的 students 表，一共有多少名学生？">
+                <span class="sug-icon">▦</span>
+                <span class="sug-text"><strong>查询演示数据库</strong><small>students 表人数</small></span>
+              </button>
+              <button class="suggestion" data-prompt="读取 notes.txt 统计行数，用计算器算 12*34，再把两个结果写进 result.txt">
+                <span class="sug-icon">✦</span>
+                <span class="sug-text"><strong>多步工具组合</strong><small>读文件 → 计算 → 写文件</small></span>
+              </button>
+            </div>
+            <div class="welcome-foot">
+              <span class="pill" id="welcomeModel">deepseek-flash</span>
+              <span class="pill" id="welcomeMode">workspace</span>
+              <span class="pill">7 个工具</span>
+              <span class="pill">六类事件</span>
+            </div>
+          </div>
+        </section>
+
+        <footer class="composer-wrap" id="composerWrap">
+          <div class="composer" id="composer">
+            <div class="command-menu" id="commandMenu" hidden></div>
+            <textarea
+              id="input"
+              rows="1"
+              placeholder="描述你希望智能体完成的任务…"
+              spellcheck="false"
+              autocomplete="off"
+            ></textarea>
+            <div class="composer-bar">
+              <div class="composer-left">
+                <div class="segmented" id="thinkingSwitch" role="group" aria-label="思考档位">
+                  <button type="button" data-level="low">Low</button>
+                  <button type="button" data-level="high" class="active">High</button>
+                  <button type="button" data-level="max">Max</button>
+                </div>
+                <span class="slash-hint">输入 <code>/</code> 查看命令</span>
+              </div>
+              <div class="composer-right">
+                <button class="send-btn" id="sendBtn" title="发送 (Enter)" aria-label="发送">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 19V5M5 12l7-7 7 7" />
+                  </svg>
+                </button>
+                <button class="stop-btn" id="stopBtn" title="停止当前任务" aria-label="停止" hidden>
+                  <span></span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <div class="modal-overlay" id="confirmModal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+        <div class="modal-icon">!</div>
+        <h3 id="confirmTitle">需要确认写操作</h3>
+        <p>智能体请求执行工具 <strong id="confirmTool"></strong>，请确认是否允许。</p>
+        <pre id="confirmArgs"></pre>
+        <div class="modal-actions">
+          <button class="btn ghost" id="denyBtn" type="button">拒绝</button>
+          <button class="btn primary" id="allowBtn" type="button">允许执行</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="modelModal" hidden>
+      <div class="modal model-modal" role="dialog" aria-modal="true" aria-labelledby="modelModalTitle">
+        <div class="modal-icon model-icon">M</div>
+        <h3 id="modelModalTitle">切换模型</h3>
+        <p>当前模型：<strong id="currentModelLabel">deepseek-flash</strong>。模型名会随下一次请求使用，接口地址与密钥仍取自 <code>.env</code>。</p>
+        <div class="model-options" id="modelOptions"></div>
+        <label class="field-label" for="modelInput">自定义模型名称</label>
+        <input class="field-input" id="modelInput" type="text" placeholder="例如 deepseek-flash" autocomplete="off" />
+        <div class="modal-actions">
+          <button class="btn ghost" id="modelCancelBtn" type="button">取消</button>
+          <button class="btn primary" id="modelSaveBtn" type="button">切换</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+    <script src="/app.js"></script>
+  </body>
+</html>
