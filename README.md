@@ -13,7 +13,7 @@ TTG Agent —— 基于大语言模型与工具调用机制的通用智能体平
 - **单页 Web 界面已完成（2026-12-15）**：`src/agent/web.py` 用标准库 `ThreadingHTTPServer` 提供静态页、会话接口、`/api/chat` SSE 与写前确认；`web/` 下为不引框架的 HTML/CSS/JS，含会话列表、流式思考、工具卡片、确认弹窗与斜杠命令。**2026-12-16 视觉定稿 AALTO 主题**：电紫 `#593EFF` × 粉 `#FFCDD8` 双色、Anton/Space Mono/Inter 三声部、反转归属、直角纪律（规格见 workspace `毕业设计/AI交接资料/Web-AALTO-设计规格.md`）。`uv run python -m agent --web` 启动，默认 `127.0.0.1:8765`；不暴露 API Key，`--yes` 可跳过确认。
 - **智能体更名 TTG Agent + TUI AALTO 主题定稿（2026-12-16）**：用户可见品牌统一 TTG Agent（Web 词标/T logo/T 水印/kicker/favicon、TUI 字符画/标题/版本行、CLI 描述、系统提示身份、`fetch_url` UA、`server_version`）；内部标识（模块 `agent`、发行名 `agent-platform`、localStorage 键、实验 fixture）按约定保留。TUI 按 AALTO DNA「翻译而非硬套」：全屏铺电紫底、反转=归属（标题/用户/确认/工具盖章/表头）、直角框、错误虚线框、代码单色 ink 落深紫、状态去绿红黄；行模式不硬铺底。交互逻辑逐字保留、测试只增不减（规格见 workspace `毕业设计/AI交接资料/TUI-AALTO-设计规格.md`，独立评审 PASS）。
 - **两个交互修复（2026-12-16，commit `6c3acec`）**：Web 新增删除会话（`DELETE /api/sessions/<id>` + 会话项 × 按钮，一键直删无确认）；TUI 全屏支持鼠标滚轮/触摸板翻页（Windows `ReadConsoleInputW`、清 QuickEdit，保留 PgUp/PgDn 与 Ctrl+C 语义）；独立评审 major/minor 已整改。
-- 测试 **1024 项通过**；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
+- 测试 **1034 项通过**（含打包阶段新增 paths/setup 10 项）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
 - 下一步：补齐附录核心代码、Word 排版；真实 API 测试（F01–F20/性能/90 次全量）未经用户同意不运行。
 - P1 验收记录：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-验收记录.md`
 - P1 独立评审报告：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-评审报告.md`（PASS WITH ISSUES：0 blocker / 0 major / 3 minor，已处理）
@@ -78,6 +78,15 @@ uv run python experiments/run_experiments.py --pre --budget-cny 0.5
 ```
 
 说明：无任务文本或 `--session <id>` 无任务文本时进入交互式 TUI；TUI 支持 `/tools`、`/thinking [low|high|max]`、`/compact`、`/clear`、`/exit`（`/quit`）。`--session <id> "任务"` 仍为单次续跑；`--list`/`--show` 不需要 API Key，也不创建数据库。非 UTF-8 重定向输出时请设 `PYTHONUTF8=1`（`⏺`/`✗`/`›` 等符号）。真实 API 调用请继续遵守 ¥20 预算，不在单元测试中使用。
+
+## 打包与分发（Windows 安装程序，2026-12-16）
+
+- 一键构建：`& packaging/build.ps1`。PyInstaller 产出 `dist/TTG-Agent/`（`ttg.exe` 控制台 TUI + `TTG Agent.exe` 原生窗口 GUI + `_internal`），Inno Setup 6 编译 `dist/installer/TTG-Agent-Setup-0.1.0.exe`。
+- 安装程序：按用户安装（免管理员）、中文界面、安装路径选择、桌面/开始菜单快捷方式两个复选（开始菜单名 `TTG Agent`，「全部」按 T 索引）；安装目录写入用户 PATH 并广播环境变化，新开 PowerShell 输入 `ttg` 即唤出 TUI；卸载移除快捷方式与 PATH，保留用户数据。
+- GUI：pywebview 原生窗口（系统 WebView2）渲染进程内单页 Web 服务；首跑未配置弹配置浮层（模型名/服务地址/API Key/思考档位/权限模式），顶栏「设置」可重开；配置写用户 `.env`，Key 不进安装包。
+- 用户数据目录：`TTG_HOME` 环境变量优先；安装后默认 `%LOCALAPPDATA%\TTG Agent`（`.env`/`data/`/`workspace/`）；开发模式保持当前目录，零回归。
+- 图标：按参考图几何重绘 TTG（底 `#593EFF`、字 `#FFCDD8`），`packaging/icon/ttg.ico` 多尺寸。
+- 依赖：pywebview 入可选组 `gui` 与 dev 组，PyInstaller 入 dev 组；主运行时依赖仍仅 `openai`/`rich`。
 
 ## 论文
 

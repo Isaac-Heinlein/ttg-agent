@@ -16,9 +16,9 @@ import json
 import sqlite3
 import sys
 from collections.abc import Awaitable, Callable, Sequence
-from pathlib import Path
 from typing import Any
 
+from agent import paths
 from agent.config import (
     MODE_VALUES,
     Config,
@@ -30,7 +30,6 @@ from agent.loop import Agent
 from agent.model import ModelAdapter, ModelError
 from agent.registry import ToolSpec, discover_tools
 from agent.storage import (
-    DEFAULT_DB_PATH,
     ConversationRow,
     MessageRow,
     SQLiteStore,
@@ -324,13 +323,14 @@ async def _run_task(
         registry,
         workspace=config.workspace,
         confirm=confirm,
-        demo_db=Path.cwd() / "data" / "demo.db",
+        demo_db=paths.demo_db_path(),
         timeout_overrides={"shell": config.shell_timeout},
     )
     model = ModelAdapter(config)
-    if session_id is not None and not Path(DEFAULT_DB_PATH).exists():
+    if session_id is not None and not paths.db_path().exists():
         return _print_cli_error(f"会话不存在：{session_id}")
-    with SQLiteStore(DEFAULT_DB_PATH) as store:
+    paths.ensure_demo_db()
+    with SQLiteStore(paths.db_path()) as store:
         if session_id is not None and store.get_conversation(session_id) is None:
             return _print_cli_error(f"会话不存在：{session_id}")
         config.workspace.mkdir(parents=True, exist_ok=True)
@@ -353,7 +353,7 @@ async def _run_interactive(
 ) -> int:
     """组装组件并进入 P2b 交互式 TUI；会话不存在时报错退出且不建库。"""
     _warn_full_mode(config)
-    db_path = Path(DEFAULT_DB_PATH)
+    db_path = paths.db_path()
     if session_id is not None:
         if not db_path.exists():
             return _print_cli_error(f"会话不存在：{session_id}")
@@ -362,6 +362,7 @@ async def _run_interactive(
                 return _print_cli_error(f"会话不存在：{session_id}")
     registry = discover_tools()
     holder: dict[str, TUI] = {}
+    paths.ensure_demo_db()
 
     async def _confirm(spec: ToolSpec, args: dict[str, Any]) -> bool:
         """把执行器的写前确认委托给当前 TUI；TUI 未就绪时默认拒绝。"""
@@ -375,7 +376,7 @@ async def _run_interactive(
         registry,
         workspace=config.workspace,
         confirm=confirm,
-        demo_db=Path.cwd() / "data" / "demo.db",
+        demo_db=paths.demo_db_path(),
         timeout_overrides={"shell": config.shell_timeout},
     )
     model = ModelAdapter(config)
@@ -454,7 +455,7 @@ def _print_session_detail(
 
 def _handle_list() -> int:
     """处理 --list：列出历史会话；数据库不存在时输出空提示且不创建文件。"""
-    db_path = Path(DEFAULT_DB_PATH)
+    db_path = paths.db_path()
     if not db_path.exists():
         print("（暂无会话）", flush=True)
         return 0
@@ -469,7 +470,7 @@ def _handle_list() -> int:
 
 def _handle_show(session_id: str) -> int:
     """处理 --show <id>：打印会话消息与工具记录；不存在时报错退出。"""
-    db_path = Path(DEFAULT_DB_PATH)
+    db_path = paths.db_path()
     if not db_path.exists():
         return _print_cli_error(f"会话不存在：{session_id}")
     try:
@@ -513,6 +514,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         _print_error("config_error", str(exc))
         return 1
+    if not config.api_key:
+        print(
+            "[提示] 尚未配置 API Key：可在 TTG Agent 图形界面「设置」中填写，"
+            f"或编辑配置文件：{paths.env_file()}",
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         if args.web:
             if args.prompt is not None or args.session is not None:

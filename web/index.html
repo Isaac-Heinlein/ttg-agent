@@ -96,6 +96,14 @@
               <span class="status-dot"></span>
               <span id="statusText">就绪</span>
             </div>
+            <button class="icon-btn settings-btn" id="settingsBtn" type="button" title="设置" aria-label="设置">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4 6h8.8M17.2 6H20M4 12h2.8M11.2 12H20M4 18h10.8M19.2 18H20" />
+                <circle cx="15" cy="6" r="2.2" />
+                <circle cx="9" cy="12" r="2.2" />
+                <circle cx="17" cy="18" r="2.2" />
+              </svg>
+            </button>
           </div>
         </header>
 
@@ -206,6 +214,52 @@
         <div class="modal-actions">
           <button class="btn ghost" id="modelCancelBtn" type="button">取消</button>
           <button class="btn primary" id="modelSaveBtn" type="button">切换</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="setupModal" hidden>
+      <div class="modal setup-modal" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+        <div class="modal-icon" aria-hidden="true">S</div>
+        <h3 id="setupTitle">首次使用 · 填写配置</h3>
+        <p>模型名、服务地址与 API Key 三者齐备后即可开始对话，配置保存在本机。</p>
+        <div class="setup-fields">
+          <div class="setup-field">
+            <label class="field-label" for="setupModel">模型名</label>
+            <input class="field-input" id="setupModel" type="text" value="deepseek-flash" placeholder="例如 deepseek-flash" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="setup-field">
+            <label class="field-label" for="setupBaseUrl">服务地址</label>
+            <input class="field-input" id="setupBaseUrl" type="text" value="https://api.deepseek.com" placeholder="https://api.deepseek.com" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="setup-field">
+            <label class="field-label" for="setupApiKey">API Key</label>
+            <input class="field-input" id="setupApiKey" type="password" placeholder="留空则保持不变" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="setup-row">
+            <div class="setup-field">
+              <label class="field-label" for="setupThinking">思考档位</label>
+              <select class="field-input field-select" id="setupThinking">
+                <option value="low">low</option>
+                <option value="high" selected>high</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+            <div class="setup-field">
+              <label class="field-label" for="setupMode">权限模式</label>
+              <select class="field-input field-select" id="setupMode">
+                <option value="read-only">read-only</option>
+                <option value="workspace" selected>workspace</option>
+                <option value="full">full</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <p class="setup-error" id="setupError" hidden></p>
+        <p class="setup-env" id="setupEnvPath" hidden></p>
+        <div class="modal-actions">
+          <button class="btn ghost" id="setupCancelBtn" type="button">取消</button>
+          <button class="btn primary" id="setupSaveBtn" type="button">保存配置</button>
         </div>
       </div>
     </div>

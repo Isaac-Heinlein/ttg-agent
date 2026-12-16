@@ -2175,3 +2175,75 @@ svg {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ============ 首跑配置浮层 · setup（沿用双色直角语言） ============ */
+/* 顶栏设置按钮：复用 icon-btn，窄屏不被压缩 */
+.settings-btn {
+  flex: none;
+}
+
+.setup-modal {
+  width: min(520px, 100%);
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+}
+
+.setup-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 2px;
+}
+
+.setup-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+/* 下拉：直角 + ink 折角箭头（data URI，不引外部资源） */
+.field-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 30px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none'%3E%3Cpath d='M1.5 1.5 6 6l4.5-4.5' stroke='%23FFCDD8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 12px 8px;
+}
+
+.field-select option {
+  background: var(--field-deep);
+  color: var(--ink);
+}
+
+/* 错误提示：虚线母题，与 error-card 同语言（选择器 specificity 需压过 .modal p） */
+.setup-modal .setup-error {
+  margin: 12px 0 0;
+  padding: 8px 11px;
+  color: var(--ink);
+  background: var(--ink-08);
+  border: 2px dashed var(--ink);
+  border-radius: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+/* 配置文件位置：mono 小字；路径区分大小写，不做 uppercase */
+.setup-modal .setup-env {
+  margin: 12px 0 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  line-height: 1.7;
+  color: var(--ink-40);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+  .setup-row {
+    grid-template-columns: 1fr;
+  }
+}

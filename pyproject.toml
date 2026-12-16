@@ -9,6 +9,9 @@ dependencies = [
     "rich>=15.0.0",
 ]
 
+[project.optional-dependencies]
+gui = ["pywebview>=5.4"]
+
 [dependency-groups]
 dev = [
     "mypy>=2.4.1",
@@ -16,6 +19,8 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.7",
+    "pyinstaller>=6.11",
+    "pywebview>=5.4",
 ]
 
 [build-system]
@@ -39,6 +44,10 @@ ignore = ["D203", "D213", "D400", "D415", "RUF001", "RUF002", "RUF003"]
 [tool.ruff.lint.pydocstyle]
 convention = "pep257"
 
+[tool.ruff.lint.per-file-ignores]
+# spec 由 PyInstaller 注入全局名（Analysis/EXE/SPECPATH 等），非未定义错误
+"packaging/ttg.spec" = ["F821"]
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
@@ -50,6 +59,10 @@ mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
 files = ["src", "tests"]
 warn_unused_configs = true
 show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["webview", "webview.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -13,6 +13,7 @@ import mimetypes
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import webbrowser
@@ -24,14 +25,23 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from agent.config import THINKING_LEVELS, Config
+from agent import paths
+from agent.config import MODE_VALUES, THINKING_LEVELS, Config, parse_dotenv
 from agent.executor import Executor
 from agent.loop import Agent, ModelProtocol, new_session_id
 from agent.model import ModelAdapter, ModelError
 from agent.registry import ToolSpec, discover_tools
 from agent.storage import DEFAULT_DB_PATH, SQLiteStore
 
-WEB_ROOT = Path(__file__).resolve().parents[2] / "web"
+
+def _default_web_root() -> Path:
+    """Web 资源目录：冻结取解包资源，开发取项目 web/。"""
+    if getattr(sys, "frozen", False):
+        return Path(str(getattr(sys, "_MEIPASS", ""))) / "web"
+    return Path(__file__).resolve().parents[2] / "web"
+
+
+WEB_ROOT = _default_web_root()
 CONFIRM_TIMEOUT = 300.0
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 DEFAULT_MODEL_CHOICES = ("deepseek-flash", "deepseek-chat", "deepseek-reasoner")
@@ -131,7 +141,7 @@ class WebApp:
             self.registry,
             workspace=config.workspace,
             confirm=confirm,
-            demo_db=Path.cwd() / "data" / "demo.db",
+            demo_db=paths.demo_db_path(),
             timeout_overrides={"shell": config.shell_timeout},
         )
         return Agent(
@@ -228,6 +238,9 @@ class WebApp:
             "max_turns": config.max_turns,
             "workspace": str(config.workspace),
             "has_key": bool(config.api_key),
+            "base_url": config.base_url,
+            "env_path": str(paths.env_file()),
+            "configured": bool(config.model and config.base_url and config.api_key),
             "tools": [
                 {
                     "name": spec.name,
@@ -237,6 +250,54 @@ class WebApp:
                 for spec in self.registry.specs()
             ],
         }
+
+    def update_setup(self, body: dict[str, Any]) -> dict[str, Any]:
+        """把首跑/重设配置写入 .env 并更新内存配置；非法取值抛 ValueError。
+
+        api_key 为空字符串表示保留原有 Key；Key 只落 .env，不落库。
+        值统一加双引号防行内注释截断；含双引号的值替换为单引号（解析器
+        不支持转义）；重写会丢失原注释（配置文件由机器管理）。
+        """
+        model = str(body.get("model", "")).strip()
+        base_url = str(body.get("base_url", "")).strip()
+        api_key = str(body.get("api_key", "")).strip()
+        thinking = str(body.get("thinking", self.config.thinking)).strip()
+        mode = str(body.get("mode", self.config.mode)).strip()
+        if not model or not base_url:
+            raise ValueError("模型名与服务地址不能为空")
+        if not base_url.startswith(("http://", "https://")):
+            raise ValueError("服务地址须以 http:// 或 https:// 开头")
+        if thinking not in THINKING_LEVELS:
+            raise ValueError("思考档位无效（可选 low/high/max）")
+        if mode not in MODE_VALUES:
+            raise ValueError("权限模式无效（可选 read-only/workspace/full）")
+        if not api_key and not self.config.api_key:
+            raise ValueError("API Key 不能为空")
+        env_path = paths.env_file()
+        values: dict[str, str] = {}
+        if env_path.is_file():
+            values = parse_dotenv(env_path.read_text(encoding="utf-8"))
+        values["MODEL"] = model
+        values["BASE_URL"] = base_url
+        if api_key:
+            values["API_KEY"] = api_key
+        values["THINKING"] = thinking
+        values["MODE"] = mode
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for key, value in values.items():
+            safe = value.replace('"', "'")
+            lines.append(f'{key}="{safe}"\n')
+        env_path.write_text("".join(lines), encoding="utf-8")
+        self.config = replace(
+            self.config,
+            model=model,
+            base_url=base_url,
+            api_key=api_key or self.config.api_key,
+            thinking=thinking,
+            mode=mode,
+        )
+        return self.config_payload()
 
 
 class WebHTTPServer(ThreadingHTTPServer):
@@ -289,6 +350,17 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """处理 POST：聊天流、停止、确认与压缩。"""
         path = urlparse(self.path).path
+        if path == "/api/setup":
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                payload = self.app.update_setup(body)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "config": payload})
+            return
         if path == "/api/chat":
             self._handle_chat()
             return
@@ -537,6 +609,28 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+def create_server(
+    config: Config,
+    *,
+    yes: bool = False,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    web_root: Path = WEB_ROOT,
+    db_path: Path | None = None,
+) -> WebHTTPServer:
+    """组装并绑定 Web 服务（不启动循环）；调用方决定阻塞或线程运行。"""
+    paths.ensure_demo_db()
+    return WebHTTPServer(
+        (host, port),
+        WebApp(
+            config,
+            db_path=paths.db_path() if db_path is None else db_path,
+            web_root=web_root,
+            auto_confirm=yes,
+        ),
+    )
+
+
 def serve_web(
     config: Config,
     *,
@@ -548,13 +642,9 @@ def serve_web(
     db_path: Path | None = None,
 ) -> int:
     """启动 Web 服务并阻塞到 Ctrl+C；返回进程退出码。"""
-    app = WebApp(
-        config,
-        db_path=DEFAULT_DB_PATH if db_path is None else db_path,
-        web_root=web_root,
-        auto_confirm=yes,
+    server = create_server(
+        config, yes=yes, host=host, port=port, web_root=web_root, db_path=db_path
     )
-    server = WebHTTPServer((host, port), app)
     bound_port = server.server_address[1]
     url = f"http://{host}:{bound_port}/"
     print(f"Web 界面：{url}", flush=True)

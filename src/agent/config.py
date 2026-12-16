@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent import paths
+
 THINKING_LEVELS: tuple[str, ...] = ("low", "high", "max")
 MODE_VALUES: tuple[str, ...] = ("read-only", "workspace", "full")
 DEFAULT_THINKING = "high"
@@ -79,6 +81,7 @@ def load_config(
     environ: Mapping[str, str] | None = None,
     thinking: str | None = None,
     mode: str | None = None,
+    base_dir: Path | None = None,
 ) -> Config:
     """读取配置：环境变量优先于 .env，thinking/mode 参数优先于两者。
 
@@ -86,7 +89,12 @@ def load_config(
     config_error；非法的 THINKING / MODE / SHELL_TIMEOUT / MAX_TURNS 取值抛出
     ConfigError。SHELL_TIMEOUT 默认 10 秒，超过 60 秒时封顶为 60 秒；
     MAX_TURNS 默认 8，必须是非负整数（0 表示不给模型任何工具）。
+    base_dir 用于解析相对 WORKSPACE（默认当前目录；安装后传用户数据目录）。
     """
+    if env_file == DEFAULT_ENV_FILE:
+        env_file = paths.env_file()
+    if base_dir is None:
+        base_dir = paths.home_dir()
     env = os.environ if environ is None else environ
     file_values: dict[str, str] = {}
     if env_file is not None:
@@ -122,7 +130,7 @@ def load_config(
     raw_workspace = (raw("WORKSPACE", DEFAULT_WORKSPACE) or DEFAULT_WORKSPACE).strip()
     workspace = Path(raw_workspace).expanduser()
     if not workspace.is_absolute():
-        workspace = (Path.cwd() / workspace).resolve()
+        workspace = (base_dir / workspace).resolve()
 
     raw_shell_timeout = (raw("SHELL_TIMEOUT", "") or "").strip()
     shell_timeout = DEFAULT_SHELL_TIMEOUT

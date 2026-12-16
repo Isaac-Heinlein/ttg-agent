@@ -38,6 +38,18 @@
     modelInput: $("modelInput"),
     modelCancelBtn: $("modelCancelBtn"),
     modelSaveBtn: $("modelSaveBtn"),
+    settingsBtn: $("settingsBtn"),
+    setupModal: $("setupModal"),
+    setupTitle: $("setupTitle"),
+    setupModel: $("setupModel"),
+    setupBaseUrl: $("setupBaseUrl"),
+    setupApiKey: $("setupApiKey"),
+    setupThinking: $("setupThinking"),
+    setupMode: $("setupMode"),
+    setupError: $("setupError"),
+    setupEnvPath: $("setupEnvPath"),
+    setupCancelBtn: $("setupCancelBtn"),
+    setupSaveBtn: $("setupSaveBtn"),
     toast: $("toast"),
   };
 
@@ -55,6 +67,8 @@
     stickToBottom: true,
     search: "",
     terminalSeen: false,
+    setupRequired: false,
+    setupSubmitting: false,
   };
 
   const COMMANDS = [
@@ -372,6 +386,130 @@
     showToast(`已切换到 ${name}`);
   }
 
+  // ============ 首跑配置浮层 ============
+  const THINKING_LEVELS = ["low", "high", "max"];
+  const PERMISSION_MODES = ["read-only", "workspace", "full"];
+
+  // 把 config 同步到顶栏/侧栏/欢迎页各处标签（loadConfig 与 setup 成功共用）
+  function applyConfig(config) {
+    state.config = config;
+    state.selectedThinking = config.thinking || "high";
+    const storedModel = window.localStorage.getItem("agent-model");
+    state.selectedModel = storedModel || config.model || "deepseek-flash";
+    updateModelLabels();
+    els.modeLabel.textContent = config.mode || "workspace";
+    els.thinkingLabel.textContent = state.selectedThinking;
+    els.welcomeModel.textContent = config.model || "未配置模型";
+    els.welcomeMode.textContent = config.mode || "workspace";
+    updateThinkingButtons();
+  }
+
+  function openSetupModal(firstRun = false) {
+    const config = state.config || {};
+    // 未配置完成时浮层保持阻塞：不允许取消或 Escape 关闭
+    const required = Boolean(firstRun) || config.configured === false;
+    state.setupRequired = required;
+    els.setupTitle.textContent = required ? "首次使用 · 填写配置" : "设置 · 运行配置";
+    els.setupModel.value = config.model || "deepseek-flash";
+    els.setupBaseUrl.value = config.base_url || "https://api.deepseek.com";
+    els.setupApiKey.value = "";
+    els.setupApiKey.placeholder = required ? "必填 · 例如 sk-xxxxxxxx" : "留空则保持不变";
+    els.setupThinking.value = THINKING_LEVELS.includes(config.thinking) ? config.thinking : "high";
+    els.setupMode.value = PERMISSION_MODES.includes(config.mode) ? config.mode : "workspace";
+    if (config.env_path) {
+      els.setupEnvPath.textContent = `配置文件：${config.env_path}`;
+      els.setupEnvPath.hidden = false;
+    } else {
+      els.setupEnvPath.hidden = true;
+    }
+    els.setupError.textContent = "";
+    els.setupError.hidden = true;
+    els.setupCancelBtn.hidden = required;
+    els.setupSaveBtn.disabled = false;
+    els.setupSaveBtn.textContent = "保存配置";
+    els.setupModal.hidden = false;
+    els.setupModel.focus();
+    els.setupModel.select();
+  }
+
+  function closeSetupModal() {
+    els.setupModal.hidden = true;
+    state.setupRequired = false;
+    if (!state.isStreaming) els.input.focus();
+  }
+
+  function showSetupError(message) {
+    els.setupError.textContent = message;
+    els.setupError.hidden = false;
+  }
+
+  async function submitSetup() {
+    if (state.setupSubmitting) return;
+    const model = els.setupModel.value.trim();
+    const baseUrl = els.setupBaseUrl.value.trim();
+    const apiKey = els.setupApiKey.value.trim();
+    if (!model) {
+      showSetupError("请填写模型名");
+      els.setupModel.focus();
+      return;
+    }
+    if (!baseUrl) {
+      showSetupError("请填写服务地址");
+      els.setupBaseUrl.focus();
+      return;
+    }
+    if (state.setupRequired && !apiKey) {
+      showSetupError("首次配置需要填写 API Key");
+      els.setupApiKey.focus();
+      return;
+    }
+    state.setupSubmitting = true;
+    els.setupSaveBtn.disabled = true;
+    els.setupSaveBtn.textContent = "保存中…";
+    els.setupError.hidden = true;
+    try {
+      const response = await fetch("/api/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // api_key 为空字符串 = 保留原有 Key 不变
+        body: JSON.stringify({
+          model,
+          base_url: baseUrl,
+          api_key: apiKey,
+          thinking: els.setupThinking.value,
+          mode: els.setupMode.value,
+        }),
+      });
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      if (!response.ok || !data || data.ok !== true) {
+        const detail =
+          data && typeof data.error === "string" && data.error
+            ? data.error
+            : `配置保存失败（HTTP ${response.status}）`;
+        throw new Error(detail);
+      }
+      if (data.config) {
+        // 同步本地记住的模型名，避免下次刷新回退到旧选择
+        if (data.config.model) window.localStorage.setItem("agent-model", data.config.model);
+        applyConfig(data.config);
+      }
+      closeSetupModal();
+      showToast("配置已保存");
+      if (!state.isStreaming) setStatus("就绪", "idle");
+    } catch (error) {
+      showSetupError(error instanceof Error ? error.message : "配置保存失败");
+    } finally {
+      state.setupSubmitting = false;
+      els.setupSaveBtn.disabled = false;
+      els.setupSaveBtn.textContent = "保存配置";
+    }
+  }
+
   function renderCommandMenu(matches) {
     els.commandMenu.innerHTML = "";
     for (const command of matches) {
@@ -451,18 +589,10 @@
       const response = await fetch("/api/config");
       if (!response.ok) throw new Error("配置读取失败");
       const config = await response.json();
-      state.config = config;
-      state.selectedThinking = config.thinking || "high";
-      const storedModel = window.localStorage.getItem("agent-model");
-      state.selectedModel = storedModel || config.model || "deepseek-flash";
-      updateModelLabels();
-      els.modeLabel.textContent = config.mode || "workspace";
-      els.thinkingLabel.textContent = state.selectedThinking;
-      els.welcomeModel.textContent = config.model || "未配置模型";
-      els.welcomeMode.textContent = config.mode || "workspace";
-      updateThinkingButtons();
-      if (!config.has_key) {
-        showToast("未检测到 API Key，请检查项目根目录的 .env", 4200);
+      applyConfig(config);
+      if (config.configured === false) {
+        // 首跑：模型名/地址/Key 未齐备，弹出阻塞式配置浮层（内含 env_path 展示）
+        openSetupModal(true);
       }
     } catch (error) {
       setStatus("连接失败", "error");
@@ -1009,7 +1139,7 @@
     els.sendBtn.hidden = streaming;
     els.sendBtn.disabled = streaming;
     els.stopBtn.hidden = !streaming;
-    if (!streaming) els.input.focus();
+    if (!streaming && els.setupModal.hidden) els.input.focus();
   }
 
   async function stopTask() {
@@ -1296,10 +1426,26 @@
         saveModel();
       }
     });
+    els.settingsBtn.addEventListener("click", () => openSetupModal(false));
+    els.setupCancelBtn.addEventListener("click", closeSetupModal);
+    els.setupSaveBtn.addEventListener("click", submitSetup);
+    [els.setupModel, els.setupBaseUrl, els.setupApiKey].forEach((field) => {
+      field.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          submitSetup();
+        }
+      });
+    });
     els.menuBtn.addEventListener("click", () => document.body.classList.toggle("sidebar-open"));
     els.sidebarBackdrop.addEventListener("click", closeSidebar);
     window.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
+      if (!els.setupModal.hidden) {
+        // 首跑阻塞态不允许 Escape 关闭；设置态可关闭
+        if (!state.setupRequired) closeSetupModal();
+        return;
+      }
       if (!els.confirmModal.hidden) {
         answerConfirm(false);
       } else if (!els.modelModal.hidden) {
@@ -1318,7 +1464,7 @@
     await loadSessions();
     updateSessionIndicator();
     updateActiveSession();
-    els.input.focus();
+    if (els.setupModal.hidden) els.input.focus();
     window.__agentReady = true;
   }
 
