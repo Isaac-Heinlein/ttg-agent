@@ -68,8 +68,11 @@ from agent.keys import (
     KEY_PAGE_UP,
     KEY_RIGHT,
     KEY_UP,
+    KEY_WHEEL_DOWN,
+    KEY_WHEEL_UP,
     SPECIAL_KEYS,
     read_key,
+    windows_input_mode,
 )
 from agent.loop import Agent
 from agent.model import ModelError
@@ -100,6 +103,7 @@ __all__ = [
     "TTG_THEME",
     "TUI",
     "VERSION_LINE",
+    "WHEEL_SCROLL_LINES",
     "banner_lines",
     "build_tool_block",
     "build_tools_table",
@@ -223,6 +227,7 @@ CONFIRM_PROMPT = "允许执行? [y/N] "
 LIVE_REFRESH_PER_SECOND = 8.0
 ARG_SUMMARY_LIMIT = 80
 TOOL_RESULT_LINES = 4
+WHEEL_SCROLL_LINES = 3
 TOOL_INDENT = "  "
 RESULT_INDENT = "    "
 SUCCESS_SYMBOL = "⏺"
@@ -1418,14 +1423,16 @@ class TUI:
         )
         self._reset_history_browse()
 
-    def _scroll_by_page(self, direction: int) -> None:
-        """按一页滚动对话区（direction=1 上滚，-1 下滚），并限制在有效范围内。"""
+    def _scroll_by_lines(self, lines: int) -> None:
+        """按行数滚动对话区（正=上滚看更早，负=下滚），并限制在有效范围内。"""
         total = len(self._all_lines())
         height = self._viewport_height()
         max_offset = max(0, total - height)
-        page = max(1, height)
-        target = self._scroll_offset + direction * page
-        self._scroll_offset = max(0, min(max_offset, target))
+        self._scroll_offset = max(0, min(max_offset, self._scroll_offset + lines))
+
+    def _scroll_by_page(self, direction: int) -> None:
+        """按一页滚动对话区（direction=1 上滚，-1 下滚），并限制在有效范围内。"""
+        self._scroll_by_lines(direction * max(1, self._viewport_height()))
 
     async def _screen_submit(self) -> int | None:
         """提交输入框内容：空白忽略；记录历史、清空输入、回底，再分发命令或任务。"""
@@ -1491,6 +1498,10 @@ class TUI:
             self._scroll_by_page(1)
         elif key == KEY_PAGE_DOWN:
             self._scroll_by_page(-1)
+        elif key == KEY_WHEEL_UP:
+            self._scroll_by_lines(WHEEL_SCROLL_LINES)
+        elif key == KEY_WHEEL_DOWN:
+            self._scroll_by_lines(-WHEEL_SCROLL_LINES)
         elif key in SPECIAL_KEYS or key == KEY_ESC:
             pass
         else:
@@ -1516,7 +1527,11 @@ class TUI:
             self._restore_history_screen(restored)
 
     async def _run_screen(self, restored: str | None) -> int:
-        """进入全屏客户端模式：初始化视图与持久 Live，运行按键循环，退出恢复终端。"""
+        """进入全屏客户端模式：初始化视图与持久 Live，运行按键循环，退出恢复终端。
+
+        用 :func:`agent.keys.windows_input_mode` 临时启用鼠标滚轮输入（Windows），
+        退出时恢复控制台模式，避免污染用户终端。
+        """
         self._init_screen_session(restored)
         live = Live(
             self._render_screen_coat(),
@@ -1529,11 +1544,12 @@ class TUI:
             get_renderable=self._render_screen_coat,
         )
         self._screen_live = live
-        try:
-            live.start(refresh=True)
-            return await self._screen_input_loop()
-        finally:
-            self._stop_screen_live()
+        with windows_input_mode():
+            try:
+                live.start(refresh=True)
+                return await self._screen_input_loop()
+            finally:
+                self._stop_screen_live()
 
     async def _screen_input_loop(self) -> int:
         """全屏输入循环：逐键读取并分发；EOF、Ctrl+C 或 Ctrl+D 空行返回 0。"""

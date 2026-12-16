@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
+from typing import Any
 
 import pytest
 
@@ -27,6 +29,8 @@ from agent.keys import (
     KEY_PAGE_UP,
     KEY_RIGHT,
     KEY_UP,
+    KEY_WHEEL_DOWN,
+    KEY_WHEEL_UP,
     POSIX_ESCAPE_SEQUENCES,
     SPECIAL_KEYS,
     WINDOWS_SPECIAL_KEYS,
@@ -98,8 +102,10 @@ def test_key_constants_are_unique_special_tokens() -> None:
         KEY_CTRL_D,
         KEY_CTRL_U,
         KEY_ESC,
+        KEY_WHEEL_UP,
+        KEY_WHEEL_DOWN,
     ]
-    assert len(set(constants)) == 15
+    assert len(set(constants)) == 17
     assert frozenset(constants) == SPECIAL_KEYS
     for token in constants:
         assert token.startswith("<") and token.endswith(">")
@@ -322,3 +328,70 @@ def test_read_key_dispatches_by_platform(
     monkeypatch.setattr(keys, "_is_windows", lambda: False)
     assert read_key() == KEY_DOWN
     assert calls == ["windows", "posix"]
+
+
+def test_map_console_key_virtual_keys_and_ctrl() -> None:
+    """ReadConsoleInputW 键映射：翻页/方向/回车/退格/Delete、Ctrl 组合与可打印字符。"""
+    assert keys.map_console_key(0x21, "", False) == keys.KEY_PAGE_UP
+    assert keys.map_console_key(0x22, "", False) == keys.KEY_PAGE_DOWN
+    assert keys.map_console_key(0x26, "", False) == keys.KEY_UP
+    assert keys.map_console_key(0x28, "", False) == keys.KEY_DOWN
+    assert keys.map_console_key(0x0D, "\r", False) == keys.KEY_ENTER
+    assert keys.map_console_key(0x08, "", False) == keys.KEY_BACKSPACE
+    assert keys.map_console_key(0x2E, "", False) == keys.KEY_DELETE
+    assert keys.map_console_key(ord("C"), "\x03", True) == keys.KEY_CTRL_C
+    assert keys.map_console_key(ord("U"), "\x15", True) == keys.KEY_CTRL_U
+    assert keys.map_console_key(ord("A"), "a", False) == "a"
+    assert keys.map_console_key(0x10, "", False) is None
+
+
+def test_wheel_token_vertical_sign_and_ignore_horizontal() -> None:
+    """垂直滚轮 delta 高 16 位有符号→WHEEL_UP/DOWN；水平/非滚轮/零增量忽略。"""
+    assert keys.wheel_token(0x0004, 120 << 16) == keys.KEY_WHEEL_UP
+    assert keys.wheel_token(0x0004, ((-120) & 0xFFFF) << 16) == keys.KEY_WHEEL_DOWN
+    assert keys.wheel_token(0x0008, 120 << 16) is None
+    assert keys.wheel_token(0x0000, 120 << 16) is None
+    assert keys.wheel_token(0x0004, 0) is None
+
+
+def test_map_console_key_ctrl_navigation_matches_legacy() -> None:
+    """Ctrl+导航/退格等同普通键（与旧 getwch 扩展路径一致）；Ctrl+其它字母忽略。"""
+    assert keys.map_console_key(0x26, "", True) == keys.KEY_UP
+    assert keys.map_console_key(0x21, "", True) == keys.KEY_PAGE_UP
+    assert keys.map_console_key(0x08, "", True) == keys.KEY_BACKSPACE
+    assert keys.map_console_key(ord("A"), "\x01", True) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="windows_input_mode 仅 Windows 生效")
+def test_windows_input_mode_enables_mouse_clears_quickedit_and_restores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模式运算：加 MOUSE/EXTENDED、清 LINE/ECHO/QuickEdit、留 PROCESSED；退出恢复。"""
+    old_mode = 0x0001 | 0x0002 | 0x0004 | 0x0040
+
+    class FakeK32:
+        def __init__(self) -> None:
+            self.modes: list[int] = []
+
+        def GetStdHandle(self, _n: int) -> int:
+            return 123
+
+        def GetConsoleMode(self, _h: int, ptr: Any) -> int:
+            ptr._obj.value = old_mode
+            return 1
+
+        def SetConsoleMode(self, _h: int, mode: int) -> int:
+            self.modes.append(mode)
+            return 1
+
+    fake = FakeK32()
+    monkeypatch.setattr(keys, "_kernel32", lambda: fake)
+    with keys.windows_input_mode():
+        active = fake.modes[-1]
+        assert active & 0x0010
+        assert active & 0x0080
+        assert not active & 0x0040
+        assert not active & 0x0002
+        assert not active & 0x0004
+        assert active & 0x0001
+    assert fake.modes[-1] == old_mode

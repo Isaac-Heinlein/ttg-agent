@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -286,3 +287,49 @@ def test_write_tool_waits_for_confirmation(tmp_path: Path) -> None:
         assert output.read_text(encoding="utf-8") == "hello"
         done = next(event for event in events if event["type"] == "done")
         assert done["data"]["reason"] == "completed"
+
+
+def test_delete_session_route(tmp_path: Path) -> None:
+    """DELETE /api/sessions/<id>：存在删三表返回 ok；再删 404；不影响其它会话。"""
+    from agent.storage import SQLiteStore
+
+    app = WebApp(_config(tmp_path), db_path=tmp_path / "agent.db")
+    db = tmp_path / "agent.db"
+    with SQLiteStore(db) as store:
+        store.ensure_conversation("del-me", "fake-model")
+        store.append_message("del-me", {"role": "user", "content": "你好"})
+        store.ensure_conversation("keep-me", "fake-model")
+    with _Server(app) as server:
+        request = urllib.request.Request(
+            f"{server.base_url}/api/sessions/del-me", method="DELETE"
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            parsed = json.loads(response.read().decode("utf-8"))
+        assert parsed == {"ok": True, "deleted": "del-me"}
+        again = urllib.request.Request(
+            f"{server.base_url}/api/sessions/del-me", method="DELETE"
+        )
+        try:
+            urllib.request.urlopen(again, timeout=10)
+            raise AssertionError("重复删除应返回 404")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+    with SQLiteStore(db) as store:
+        assert store.get_conversation("del-me") is None
+        assert store.load_messages("del-me") == []
+        assert store.get_tool_logs("del-me") == []
+        assert store.get_conversation("keep-me") is not None
+
+
+def test_delete_empty_id_bad_request(tmp_path: Path) -> None:
+    """DELETE /api/sessions/（空编号）返回 400。"""
+    app = WebApp(_config(tmp_path), db_path=tmp_path / "agent.db")
+    with _Server(app) as server:
+        request = urllib.request.Request(
+            f"{server.base_url}/api/sessions/", method="DELETE"
+        )
+        try:
+            urllib.request.urlopen(request, timeout=10)
+            raise AssertionError("空编号应返回 400")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400

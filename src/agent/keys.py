@@ -1,8 +1,10 @@
 r"""终端原始按键读取（P2b 全屏客户端模式）：跨平台返回统一的按键 token。
 
-Windows 使用 ``msvcrt.getwch()``：扩展键以 ``\x00``/``\xe0`` 开头，再读第二个
-字符映射为方向键、Home/End/Delete/PgUp/PgDn；POSIX 使用 ``termios`` 原始模式
-与 ``os.read`` 读取字节，并解析 ANSI 转义序列（尽力支持；主平台为 Windows）。
+Windows 真实路径使用 ``ReadConsoleInputW`` 统一读按键与鼠标滚轮（虚拟键码映射
+方向键、Home/End/Delete/PgUp/PgDn，滚轮映射 ``KEY_WHEEL_*``）；注入 ``getwch``
+时仍走旧 ``msvcrt`` 扩展键路径（``\x00``/``\xe0`` 开头再读第二字符）。POSIX 使用
+``termios`` 原始模式与 ``os.read`` 读取字节，并解析 ANSI 转义序列（尽力支持；
+主平台为 Windows，滚轮仅 Windows）。
 可打印字符（含中文）直接返回单个字符，其余按键返回本模块导出的 ``KEY_*``
 常量；无法识别的按键忽略。输入结束（EOF）时抛出 EOFError；Ctrl+C 既可能由
 界面的 SIGINT 处理函数表现为 KeyboardInterrupt，也可能读成 ``KEY_CTRL_C``。
@@ -11,12 +13,13 @@ Windows 使用 ``msvcrt.getwch()``：扩展键以 ``\x00``/``\xe0`` 开头，再
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import importlib
 import os
 import select
 import sys
 from collections.abc import Callable, Iterator
-from typing import Any, cast
+from typing import Any
 
 __all__ = [
     "KEY_BACKSPACE",
@@ -34,15 +37,20 @@ __all__ = [
     "KEY_PAGE_UP",
     "KEY_RIGHT",
     "KEY_UP",
+    "KEY_WHEEL_DOWN",
+    "KEY_WHEEL_UP",
     "POSIX_ESCAPE_SEQUENCES",
     "SPECIAL_KEYS",
     "WINDOWS_SPECIAL_KEYS",
     "decode_posix_escape",
+    "map_console_key",
     "map_windows_key",
     "parse_posix_bytes",
     "read_key",
     "read_posix_key",
     "read_windows_key",
+    "wheel_token",
+    "windows_input_mode",
 ]
 
 KEY_ENTER = "<enter>"
@@ -60,6 +68,8 @@ KEY_CTRL_C = "<ctrl_c>"
 KEY_CTRL_D = "<ctrl_d>"
 KEY_CTRL_U = "<ctrl_u>"
 KEY_ESC = "<esc>"
+KEY_WHEEL_UP = "<wheel_up>"
+KEY_WHEEL_DOWN = "<wheel_down>"
 
 SPECIAL_KEYS: frozenset[str] = frozenset(
     {
@@ -78,6 +88,8 @@ SPECIAL_KEYS: frozenset[str] = frozenset(
         KEY_CTRL_D,
         KEY_CTRL_U,
         KEY_ESC,
+        KEY_WHEEL_UP,
+        KEY_WHEEL_DOWN,
     }
 )
 
@@ -158,28 +170,211 @@ def map_windows_key(first: str, second: str | None = None) -> str | None:
     return first
 
 
-def _load_getwch() -> Callable[[], str]:
-    """加载 Windows 的 ``msvcrt.getwch``；仅在未注入读取函数时调用。"""
-    msvcrt = importlib.import_module("msvcrt")
-    getwch = getattr(msvcrt, "getwch", None)
-    if not callable(getwch):
-        raise RuntimeError("当前平台不支持 msvcrt.getwch")
-    return cast(Callable[[], str], getwch)
+# Windows 控制台输入（ReadConsoleInputW）所需常量与结构体；仅 Windows 真实路径使用。
+_STD_INPUT_HANDLE = -10
+_KEY_EVENT = 0x0001
+_MOUSE_EVENT = 0x0002
+_MOUSE_WHEELED = 0x0004
+_ENABLE_MOUSE_INPUT = 0x0010
+_ENABLE_EXTENDED_FLAGS = 0x0080
+_ENABLE_QUICK_EDIT_MODE = 0x0040
+_ENABLE_LINE_INPUT = 0x0002
+_ENABLE_ECHO_INPUT = 0x0004
+_LEFT_CTRL_PRESSED = 0x0008
+_RIGHT_CTRL_PRESSED = 0x0004
+_VK_BACK = 0x08
+_VK_RETURN = 0x0D
+_VK_ESCAPE = 0x1B
+_VK_PRIOR = 0x21
+_VK_NEXT = 0x22
+_VK_END = 0x23
+_VK_HOME = 0x24
+_VK_LEFT = 0x25
+_VK_UP = 0x26
+_VK_RIGHT = 0x27
+_VK_DOWN = 0x28
+_VK_DELETE = 0x2E
+
+_VK_TOKENS: dict[int, str] = {
+    _VK_RETURN: KEY_ENTER,
+    _VK_ESCAPE: KEY_ESC,
+    _VK_BACK: KEY_BACKSPACE,
+    _VK_DELETE: KEY_DELETE,
+    _VK_PRIOR: KEY_PAGE_UP,
+    _VK_NEXT: KEY_PAGE_DOWN,
+    _VK_UP: KEY_UP,
+    _VK_DOWN: KEY_DOWN,
+    _VK_LEFT: KEY_LEFT,
+    _VK_RIGHT: KEY_RIGHT,
+    _VK_HOME: KEY_HOME,
+    _VK_END: KEY_END,
+}
+
+
+class _COORD(ctypes.Structure):
+    """控制台坐标（鼠标位置）。"""
+
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+
+class _KEY_EVENT_RECORD(ctypes.Structure):
+    """KEY_EVENT_RECORD：按键按下/抬起、虚拟键码与 Unicode 字符。"""
+
+    _fields_ = [
+        ("bKeyDown", ctypes.c_int),
+        ("wRepeatCount", ctypes.c_ushort),
+        ("wVirtualKeyCode", ctypes.c_ushort),
+        ("wVirtualScanCode", ctypes.c_ushort),
+        ("UnicodeChar", ctypes.c_wchar),
+        ("dwControlKeyState", ctypes.c_uint),
+    ]
+
+
+class _MOUSE_EVENT_RECORD(ctypes.Structure):
+    """MOUSE_EVENT_RECORD：滚轮时 dwButtonState 高 16 位为有符号增量。"""
+
+    _fields_ = [
+        ("dwMousePosition", _COORD),
+        ("dwButtonState", ctypes.c_uint),
+        ("dwControlKeyState", ctypes.c_uint),
+        ("dwEventFlags", ctypes.c_uint),
+    ]
+
+
+class _INPUT_EVENT(ctypes.Union):
+    """INPUT_RECORD 的事件联合；补 padding 保证不小于真实联合尺寸。"""
+
+    _fields_ = [
+        ("KeyEvent", _KEY_EVENT_RECORD),
+        ("MouseEvent", _MOUSE_EVENT_RECORD),
+        ("_pad", ctypes.c_ubyte * 16),
+    ]
+
+
+class _INPUT_RECORD(ctypes.Structure):
+    """INPUT_RECORD：EventType + 事件联合。"""
+
+    _fields_ = [("EventType", ctypes.c_ushort), ("Event", _INPUT_EVENT)]
+
+
+def _kernel32() -> ctypes.WinDLL:
+    """懒加载 kernel32 并声明签名（仅 Windows 调用，避免 POSIX 导入失败）。"""
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib.GetStdHandle.restype = ctypes.c_void_p
+    lib.GetStdHandle.argtypes = [ctypes.c_uint]
+    lib.ReadConsoleInputW.restype = ctypes.c_int
+    lib.ReadConsoleInputW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_INPUT_RECORD),
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    lib.GetConsoleMode.restype = ctypes.c_int
+    lib.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+    lib.SetConsoleMode.restype = ctypes.c_int
+    lib.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    return lib
+
+
+def map_console_key(vk: int, char: str, ctrl: bool) -> str | None:
+    """把控制台 KEY_EVENT 映射为统一 token；Ctrl+C/D/U 优先，其余 Ctrl+导航等同普通键。
+
+    与旧 getwch 扩展键路径保持一致（扩展前缀不看修饰键），避免 Ctrl+方向等行为回归。
+    """
+    if ctrl:
+        if vk == ord("C") or char == "\x03":
+            return KEY_CTRL_C
+        if vk == ord("D") or char == "\x04":
+            return KEY_CTRL_D
+        if vk == ord("U") or char == "\x15":
+            return KEY_CTRL_U
+    if vk in _VK_TOKENS:
+        return _VK_TOKENS[vk]
+    if char and char >= " ":
+        return char
+    return None
+
+
+def wheel_token(event_flags: int, button_state: int) -> str | None:
+    """垂直滚轮→WHEEL_UP/DOWN（delta 高 16 位有符号）；水平滚轮与其它鼠标事件忽略。"""
+    if not event_flags & _MOUSE_WHEELED:
+        return None
+    delta = (button_state >> 16) & 0xFFFF
+    if delta >= 0x8000:
+        delta -= 0x10000
+    if delta > 0:
+        return KEY_WHEEL_UP
+    if delta < 0:
+        return KEY_WHEEL_DOWN
+    return None
+
+
+@contextlib.contextmanager
+def windows_input_mode() -> Iterator[None]:
+    """临时启用鼠标输入与扩展标志（保留 Ctrl+C 处理语义），退出恢复原控制台模式。
+
+    非 Windows 为空操作。关闭行输入/回显以原始读取按键；清除 QuickEdit（否则传统
+    conhost 把滚轮消费为缓冲区滚动、不进输入缓冲）；滚轮事件由此进入输入缓冲。
+    SetConsoleMode 失败时按旧模式降级（按键仍可用、滚轮静默缺失）。
+    """
+    if os.name != "nt":
+        yield
+        return
+    kernel32 = _kernel32()
+    handle = kernel32.GetStdHandle(_STD_INPUT_HANDLE)
+    old = ctypes.c_uint()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(old)):
+        yield
+        return
+    new = (old.value | _ENABLE_MOUSE_INPUT | _ENABLE_EXTENDED_FLAGS) & ~(
+        _ENABLE_LINE_INPUT | _ENABLE_ECHO_INPUT | _ENABLE_QUICK_EDIT_MODE
+    )
+    if not kernel32.SetConsoleMode(handle, new):
+        yield
+        return
+    try:
+        yield
+    finally:
+        kernel32.SetConsoleMode(handle, old.value)
+
+
+def _read_console_token(handle: int) -> str | None:
+    """读一条 INPUT_RECORD：按键按下→map_console_key，滚轮→wheel_token；其余忽略。"""
+    kernel32 = _kernel32()
+    record = _INPUT_RECORD()
+    read = ctypes.c_uint()
+    ok = kernel32.ReadConsoleInputW(handle, ctypes.byref(record), 1, ctypes.byref(read))
+    if not ok or read.value == 0:
+        raise EOFError
+    if record.EventType == _KEY_EVENT and record.Event.KeyEvent.bKeyDown:
+        key = record.Event.KeyEvent
+        ctrl = bool(key.dwControlKeyState & (_LEFT_CTRL_PRESSED | _RIGHT_CTRL_PRESSED))
+        return map_console_key(key.wVirtualKeyCode, key.UnicodeChar, ctrl)
+    if record.EventType == _MOUSE_EVENT:
+        mouse = record.Event.MouseEvent
+        return wheel_token(mouse.dwEventFlags, mouse.dwButtonState)
+    return None
 
 
 def read_windows_key(getwch: Callable[[], str] | None = None) -> str:
-    """从 Windows 控制台读取一个按键 token；无法识别的按键忽略并继续读取。
+    """从 Windows 控制台读取一个按键/滚轮 token；无法识别的输入忽略并继续读取。
 
-    ``getwch`` 可注入（测试用假队列）；默认使用 ``msvcrt.getwch``。输入结束时
-    ``getwch`` 抛出的 EOFError/KeyboardInterrupt 原样交给调用方处理。
+    ``getwch`` 可注入（测试用假队列）走旧 msvcrt 扩展键路径；真实路径用
+    ``ReadConsoleInputW`` 统一读按键与鼠标滚轮（Windows Terminal 滚轮翻页）。
+    输入结束时抛出 EOFError；Ctrl+C 由 SIGINT 处理函数表现为 KeyboardInterrupt。
     """
-    reader = _load_getwch() if getwch is None else getwch
+    if getwch is not None:
+        while True:
+            first = getwch()
+            second: str | None = None
+            if first in ("\x00", "\xe0"):
+                second = getwch()
+            token = map_windows_key(first, second)
+            if token is not None:
+                return token
+    handle = _kernel32().GetStdHandle(_STD_INPUT_HANDLE)
     while True:
-        first = reader()
-        second: str | None = None
-        if first in ("\x00", "\xe0"):
-            second = reader()
-        token = map_windows_key(first, second)
+        token = _read_console_token(handle)
         if token is not None:
             return token
 
@@ -350,7 +545,7 @@ def _is_windows() -> bool:
 
 
 def read_key() -> str:
-    """读取一个按键 token：Windows 用 ``msvcrt.getwch``，POSIX 解析原始字节。"""
+    """读取一个按键/滚轮 token：Windows 用 ReadConsoleInputW，POSIX 解析原始字节。"""
     if _is_windows():
         return read_windows_key()
     return read_posix_key()

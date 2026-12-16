@@ -499,20 +499,62 @@
       return;
     }
     for (const session of sessions) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "session-item";
-      button.dataset.id = session.id;
-      if (session.id === state.currentSessionId) button.classList.add("active");
-      button.innerHTML = `
+      const item = document.createElement("div");
+      item.className = "session-item";
+      item.dataset.id = session.id;
+      item.setAttribute("role", "button");
+      item.tabIndex = 0;
+      if (session.id === state.currentSessionId) item.classList.add("active");
+      item.innerHTML = `
         <span class="dot"></span>
         <span class="session-copy">
           <span class="session-name">${escapeHtml(session.title || "新对话")}</span>
           <span class="session-time">${escapeHtml(formatTime(session.updated_at))}</span>
         </span>
       `;
-      button.addEventListener("click", () => openSession(session.id));
-      els.sessionList.appendChild(button);
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "session-delete";
+      del.title = "删除会话";
+      del.setAttribute("aria-label", `删除会话 ${session.title || "新对话"}`);
+      del.textContent = "×";
+      del.addEventListener("click", (event) => {
+        event.stopPropagation();
+        deleteSession(session);
+      });
+      del.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+      });
+      item.appendChild(del);
+      item.addEventListener("click", () => openSession(session.id));
+      item.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          openSession(session.id);
+        }
+      });
+      els.sessionList.appendChild(item);
+    }
+  }
+
+  async function deleteSession(session) {
+    if (session.id === state.currentSessionId && state.isStreaming) {
+      showToast("请先停止当前任务再删除该会话");
+      return;
+    }
+    const title = session.title || "新对话";
+    if (!window.confirm(`删除会话「${title}」？消息与工具记录将一并删除，不可恢复。`)) return;
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) throw new Error("删除失败");
+      if (session.id === state.currentSessionId) newChat();
+      await loadSessions();
+      updateSessionIndicator();
+      showToast("会话已删除");
+    } catch {
+      showToast("删除会话失败");
     }
   }
 

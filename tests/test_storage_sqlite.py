@@ -1000,3 +1000,21 @@ async def test_agent_loop_persists_and_resumes_with_sqlite_store(
         assert final_rows[5].content == "56088 是对的。"
         assert final_rows[5].reasoning_content == "接着回答"
         assert len(reopened.get_tool_logs(session_id)) == 1
+
+
+def test_delete_conversation_removes_three_tables_and_keeps_others(
+    tmp_path: Path,
+) -> None:
+    """delete_conversation 删会话/消息/工具日志；不存在返回 False；不影响其它会话。"""
+    with SQLiteStore(tmp_path / "agent.db") as store:
+        store.ensure_conversation("a", "m")
+        store.append_message("a", {"role": "user", "content": "x"})
+        store.ensure_conversation("b", "m")
+        store.append_message("b", {"role": "user", "content": "y"})
+        assert store.delete_conversation("a") is True
+        assert store.get_conversation("a") is None
+        assert store.load_messages("a") == []
+        assert store.get_tool_logs("a") == []
+        assert store.get_conversation("b") is not None
+        assert len(store.load_messages("b")) == 1
+        assert store.delete_conversation("a") is False

@@ -423,6 +423,26 @@ class SQLiteStore:
             return None
         return _conversation_from_row(row)
 
+    def delete_conversation(self, session_id: str) -> bool:
+        """事务内删除会话及其消息与工具日志；会话存在返回 True，否则 False。
+
+        显式删除三表（不依赖外键级联开关），不影响其它会话与 setting。
+        """
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT 1 FROM conversation WHERE id = ?", (session_id,)
+            ).fetchone()
+            if existing is None:
+                return False
+            self._conn.execute(
+                "DELETE FROM message WHERE conversation_id = ?", (session_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM tool_call_log WHERE conversation_id = ?", (session_id,)
+            )
+            self._conn.execute("DELETE FROM conversation WHERE id = ?", (session_id,))
+            return True
+
     def get_message_rows(self, session_id: str) -> list[MessageRow]:
         """按 seq 升序返回消息行（给 --show 与后续 /compact 用）。"""
         rows = self._conn.execute(

@@ -47,6 +47,8 @@ from agent.keys import (
     KEY_PAGE_UP,
     KEY_RIGHT,
     KEY_UP,
+    KEY_WHEEL_DOWN,
+    KEY_WHEEL_UP,
     SPECIAL_KEYS,
 )
 from agent.loop import Agent
@@ -1593,6 +1595,27 @@ async def test_screen_scroll_page_scroll_and_auto_follow(tmp_path: Path) -> None
         assert "› 新问题" in final
         assert "新回答。" in final
         assert "累计 token 10" in status_lines(final)[1]
+
+
+async def test_screen_mouse_wheel_scrolls_context(tmp_path: Path) -> None:
+    """滚轮上滚看更早上下文、下滚回底；与 PgUp/PgDn 共用 clamp（Windows 滚轮）。"""
+    session_id = "wheel12345678"
+    seed_long_history(tmp_path, session_id, pairs=30)
+    with screen_harness(tmp_path, keys=[]) as h:
+        tui = h.tui
+        tui._init_screen_session(session_id)
+        assert tui._scroll_offset == 0
+        await press(tui, KEY_WHEEL_UP)
+        assert tui._scroll_offset == 3
+        assert "回答30" not in snapshot(tui)
+        await press(tui, KEY_WHEEL_UP)
+        assert tui._scroll_offset == 6
+        await press(tui, KEY_WHEEL_DOWN)
+        assert tui._scroll_offset == 3
+        await press(tui, KEY_WHEEL_DOWN)
+        await press(tui, KEY_WHEEL_DOWN)
+        assert tui._scroll_offset == 0
+        assert "回答30" in snapshot(tui)
 
 
 async def test_screen_restore_history_skips_tool_system_and_reasoning(

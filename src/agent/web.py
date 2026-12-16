@@ -195,6 +195,22 @@ class WebApp:
                 "tool_logs": tool_logs,
             }
 
+    def delete_session(self, session_id: str) -> bool:
+        """删除会话；若正在运行先取消并注销活动代理，再删库；不存在返回 False。
+
+        竞态边界：cancel 仅置标志，删后仍在写的任务会被外键拒绝而表现为 SSE error，
+        不产生孤儿数据；注销后新到的同编号任务会经 ensure_conversation 重建会话。
+        前端已禁止在流式运行时删除当前会话，本地单用户场景可接受。
+        """
+        with self._lock:
+            agent = self._active.pop(session_id, None)
+        if agent is not None:
+            agent.cancel()
+        if not self.db_path.exists():
+            return False
+        with SQLiteStore(self.db_path) as store:
+            return store.delete_conversation(session_id)
+
     def config_payload(self) -> dict[str, Any]:
         """返回页面需要的非敏感配置与工具清单。"""
         config = self.config
@@ -300,6 +316,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/compact":
             self._handle_compact()
+            return
+        self._send_json({"error": "接口不存在"}, status=HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self) -> None:
+        """处理 DELETE：删除指定会话（/api/sessions/<id>）。"""
+        path = urlparse(self.path).path
+        prefix = "/api/sessions/"
+        if path.startswith(prefix):
+            session_id = unquote(path[len(prefix) :])
+            if not session_id:
+                self._send_json(
+                    {"error": "会话编号不能为空"}, status=HTTPStatus.BAD_REQUEST
+                )
+                return
+            if not self.app.delete_session(session_id):
+                self._send_json({"error": "会话不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json({"ok": True, "deleted": session_id})
             return
         self._send_json({"error": "接口不存在"}, status=HTTPStatus.NOT_FOUND)
 
