@@ -19,20 +19,20 @@ BG = (0x59, 0x3E, 0xFF)  # #593EFF 紫底
 FG = (0xFF, 0xCD, 0xD8)  # #FFCDD8 粉字
 
 CANVAS = 1024
-# 字母整体高度约占画面 70%，居中
-H = 716
+# 字母整体高度约占画面 62%、总宽约 84%，居中留白（用户微调：往中间缩）
+H = 640
 TOP = (CANVAS - H) // 2
 # 三字母等宽 W、均匀间距 G；总宽 3W+2G 居中
-W = 296
-GAP = 40
+W = 262
+GAP = 36
 TOTAL = 3 * W + 2 * GAP
 LEFT = (CANVAS - TOTAL) // 2
 # 笔画：横 bar 厚 T（≈0.205H）、竖 bar 宽 S（≈0.17H），参照参考图
-T = 146
-S = 120
+T = 131
+S = 108
 # G 中部向内短横：厚度与内伸长度
-SPUR_T = 110
-SPUR_LEN = 148
+SPUR_T = 98
+SPUR_LEN = 132
 
 ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 
