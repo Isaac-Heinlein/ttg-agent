@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     """构造命令行参数解析器（单次任务、交互式 TUI、会话查询与权限选项）。"""
     parser = argparse.ArgumentParser(
         prog="python -m agent",
-        description="运行单次任务、进入交互式 TUI，或查询历史会话。",
+        description="TTG Agent：运行单次任务、进入交互式 TUI，或查询历史会话。",
     )
     parser.add_argument(
         "prompt",

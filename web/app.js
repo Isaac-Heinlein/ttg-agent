@@ -553,9 +553,9 @@
     const root = document.createElement("div");
     root.className = "message assistant";
     root.innerHTML = `
-      <div class="avatar">A</div>
+      <div class="avatar">T</div>
       <div class="assistant-body">
-        <div class="assistant-label">Agent <span>本地智能体</span></div>
+        <div class="assistant-label">TTG Agent <span>本地智能体</span></div>
         <div class="turns"></div>
       </div>
     `;

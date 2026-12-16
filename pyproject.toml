@@ -1,7 +1,7 @@
 [project]
 name = "agent-platform"
 version = "0.1.0"
-description = "最小可用的通用智能体平台"
+description = "TTG Agent：最小可用的通用智能体平台"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [

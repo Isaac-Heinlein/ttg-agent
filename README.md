@@ -1,6 +1,6 @@
-# agent-platform
+# TTG Agent
 
-基于大语言模型与工具调用机制的通用智能体平台（2027 届毕业设计项目）。
+TTG Agent —— 基于大语言模型与工具调用机制的通用智能体平台（2027 届毕业设计项目）。
 
 ## 当前状态
 
@@ -11,7 +11,8 @@
 - **P4 预实验已完成（2026-12-15）**：新增 30 个固定任务与独立评分器（`tests/experiment_tasks.py`）、运行器（`experiments/run_experiments.py`，支持 `--list`/`--dry-run`/`--pre`/`--tasks`/`--groups`/`--budget-cny`/`--out`）；5 任务×3 组真实预实验 15 次：A 1/5、B 4/5、C 5/5，平均 total token 1926.4，费用估算 **¥0.0355**，结果见 `experiments/results/pre_20261215_201704.json`。F01–F20、性能测试、90 次全量**未运行**（用户明确要求不跑满 90 次，费用敏感）。
 - **TUI 全屏客户端化修订已完成（2026-12-15，commit `270609e`）**：真实终端自动进入全屏模式（`Live(screen=True)`）：顶部标题、中间可滚动对话区、底部固定圆角输入框、输入框下两行状态栏（就绪/思考中/生成回答/调用工具/等待确认/压缩上下文 + 权限/思考/模型 + 轮次/本轮与累计 token）；支持输入编辑、提交历史、PageUp/PageDown 滚动、单键确认 y/n、Ctrl+C 取消/退出、`/tools` `/thinking` `/compact` `/clear` `/exit`；新增 `src/agent/keys.py`（Windows `msvcrt` / POSIX termios 原始按键）。非 TTY/重定向/注入 `read_line` 自动回退原行模式；full 权限警告在全屏欢迎页也显示。
 - **单页 Web 界面已完成（2026-12-15）**：`src/agent/web.py` 用标准库 `ThreadingHTTPServer` 提供静态页、会话接口、`/api/chat` SSE 与写前确认；`web/` 下为不引框架的 HTML/CSS/JS，含会话列表、流式思考、工具卡片、确认弹窗与斜杠命令。**2026-12-16 视觉定稿 AALTO 主题**：电紫 `#593EFF` × 粉 `#FFCDD8` 双色、Anton/Space Mono/Inter 三声部、反转归属、直角纪律（规格见 workspace `毕业设计/AI交接资料/Web-AALTO-设计规格.md`）。`uv run python -m agent --web` 启动，默认 `127.0.0.1:8765`；不暴露 API Key，`--yes` 可跳过确认。
-- 测试 **1008 项通过**（核心 690 + P4 实验设施 234 + TUI 全屏修订 80 + Web 4）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
+- **智能体更名 TTG Agent + TUI AALTO 主题定稿（2026-12-16）**：用户可见品牌统一 TTG Agent（Web 词标/T logo/T 水印/kicker/favicon、TUI 字符画/标题/版本行、CLI 描述、系统提示身份、`fetch_url` UA、`server_version`）；内部标识（模块 `agent`、发行名 `agent-platform`、localStorage 键、实验 fixture）按约定保留。TUI 按 AALTO DNA「翻译而非硬套」：全屏铺电紫底、反转=归属（标题/用户/确认/工具盖章/表头）、直角框、错误虚线框、代码单色 ink 落深紫、状态去绿红黄；行模式不硬铺底。交互逻辑逐字保留、测试只增不减（规格见 workspace `毕业设计/AI交接资料/TUI-AALTO-设计规格.md`，独立评审 PASS）。
+- 测试 **1016 项通过**（较上版 +8：TUI 双色纪律/全屏底 coat/反转/代码单色新增测试）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
 - 下一步：补齐附录核心代码、Word 排版；真实 API 测试（F01–F20/性能/90 次全量）未经用户同意不运行。
 - P1 验收记录：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-验收记录.md`
 - P1 独立评审报告：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-评审报告.md`（PASS WITH ISSUES：0 blocker / 0 major / 3 minor，已处理）

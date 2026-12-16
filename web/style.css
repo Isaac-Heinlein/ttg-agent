@@ -1,5 +1,5 @@
 /* ============================================================
-   AALTO© THEME — 通用智能体平台 Web 完整独立样式表
+   AALTO© THEME — TTG Agent · 通用智能体平台 Web 完整独立样式表
    依据 web/aalto/DESIGN.md（lead 定稿）实现；预览页只加载本文件。
    DNA：field #593EFF 电紫底 / ink #FFCDD8 blush 墨，双色纪律。
    三声部：Anton 纪念碑（拉丁）/ Noto Sans SC 900 中文纪念碑 /
@@ -8,7 +8,7 @@
    反转 = 归属/激活：用户气泡、激活会话、选中档位、主按钮、
            代码标题条、表头 = ink 底 field 字。
    母题：手绘双线圈椭圆（新建/发送）、巨字下双贝塞尔下划线、
-           细线拱形 A 水印（opacity .07）。每屏只留一笔不完美。
+           细线 T 字水印（opacity .07）。每屏只留一笔不完美。
    状态语言：反转 / 虚线 / 脉冲 / 微标签，废除绿红琥珀。
    ============================================================ */
 
@@ -149,7 +149,7 @@ svg {
   overflow: hidden;
 }
 
-/* 细线拱形 A 水印 —— 母题，opacity .07，被 .main overflow:hidden 裁切 */
+/* 细线 T 字水印 —— 母题，opacity .07，被 .main overflow:hidden 裁切 */
 .main::after {
   content: "";
   position: absolute;
@@ -157,7 +157,7 @@ svg {
   right: -30px;
   height: min(560px, 70%);
   aspect-ratio: 220 / 340;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 220 340' fill='none' stroke='%23FFCDD8'%3E%3Cpath d='M30 330 V130 Q30 18 110 18 Q190 18 190 130 V330' stroke-width='7'/%3E%3Cpath d='M2 232 H158' stroke-width='7'/%3E%3Cpath d='M158 232 L196 262' stroke-width='7'/%3E%3C/svg%3E") center / contain no-repeat;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 220 340' fill='none' stroke='%23FFCDD8'%3E%3Cpath d='M22 44 Q110 32 198 44' stroke-width='7'/%3E%3Cpath d='M110 44 Q103 190 110 330' stroke-width='7'/%3E%3C/svg%3E") center / contain no-repeat;
   opacity: 0.07;
   pointer-events: none;
   z-index: 0;

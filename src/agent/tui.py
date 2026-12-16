@@ -4,12 +4,15 @@
 ``sys.stdin.isatty()`` 且未注入 ``read_line`` 才进入全屏客户端；否则保持逐行输入
 的行模式（管道、重定向与注入 ``read_line`` 的测试仍走原路径）。全屏模式用
 ``rich.live.Live(..., screen=True)`` 全程托管布局：标题 1 行、可滚动对话区
-（ratio=1）、3 行圆角输入框与 2 行状态栏，按键由 :mod:`agent.keys` 读取，退出或
+（ratio=1）、3 行直角输入框与 2 行状态栏，按键由 :mod:`agent.keys` 读取，退出或
 异常时恢复终端。两种模式共用事件语义：状态栏轮次取自 ``turn``，``thinking``
 （``phase=end``）的用量显示为“本轮 token”，``done.usage`` 累加到本次会话的
 “累计 token”；写工具执行前通过 :meth:`TUI.ask_confirm` 确认，默认拒绝；运行中
 Ctrl+C 调用 ``Agent.cancel()`` 由内核产出 ``done(cancelled)``，空闲退出、确认
 拒绝；``/compact`` 调用 ``Agent.compact`` 压缩较早历史。
+
+视觉层采用 AALTO 双色 DNA（field 紫底 / ink 粉墨，反转=归属/激活，虚线=错误），
+品牌为 TTG Agent；只换观感与品牌字符串，交互逻辑与 plain 文本输出保持不变。
 """
 
 from __future__ import annotations
@@ -23,18 +26,29 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from types import FrameType
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal, cast
 
+from pygments.style import Style as PygmentsStyle  # type: ignore[import-untyped]
+from pygments.token import (  # type: ignore[import-untyped]
+    Comment,
+    Generic,
+    Keyword,
+    Name,
+    String,
+    Token,
+)
 from rich import box
 from rich.cells import cell_len
-from rich.console import Console, Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.layout import Layout
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.segment import Segment, SegmentLines
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
+from rich.theme import Theme
 
 from agent.config import Config
 from agent.events import Event
@@ -68,10 +82,22 @@ __all__ = [
     "BANNER_MIN_WIDTH",
     "CONFIRM_PROMPT",
     "FAILURE_SYMBOL",
+    "FIELD",
+    "FIELD_DEEP",
+    "INK",
+    "INK_08",
+    "INK_14",
+    "INK_25",
+    "INK_40",
+    "INK_55",
+    "INK_70",
     "INPUT_PROMPT",
+    "INV_55",
+    "INV_70",
     "LIVE_REFRESH_PER_SECOND",
     "SUCCESS_SYMBOL",
     "TOOL_RESULT_LINES",
+    "TTG_THEME",
     "TUI",
     "VERSION_LINE",
     "banner_lines",
@@ -88,19 +114,110 @@ __all__ = [
     "usage_total_tokens",
 ]
 
-# 启动字符画（规格 9.2 的 AGENT 图案），每行显示宽度均不超过 60 列。
+# AALTO 双色 DNA 令牌（规格 §1）：终端无 alpha 透明，Web 的 ink 透明档已按
+# round(a*ink + (1-a)*field) 预混到 field 底成不透明 hex；全屏只有 field/ink 两个
+# 色相（FIELD_DEEP 是 field 深一档，除外），状态语义用反转/虚线/微标签表达。
+FIELD = "#593EFF"  # 电紫 · 全屏底色
+FIELD_DEEP = "#4A31E8"  # 深一档紫 · 代码块底（不是第三色相）
+INK = "#FFCDD8"  # blush 粉 · 主墨
+INK_70 = "#CDA2E4"  # 次级功能文字（提示/版本/状态副行）
+INK_55 = "#B48DEA"  # 弱功能文字（思考过程、就绪态）
+INK_40 = "#9B77EF"  # 装饰/禁用态
+INK_25 = "#8262F5"  # 发丝线/边框/树形符号
+INK_14 = "#7052FA"  # 极弱分隔
+INK_08 = "#6649FC"  # 极弱底
+INV_70 = "#8B69F3"  # 反转块（ink 底）内次级文字
+INV_55 = "#A47EED"  # 反转块（ink 底）内弱文字
+
+# 反转 = 归属/激活：用户拥有的块（用户消息、确认、标题栏、工具盖章、表头）ink 底
+# field 字；智能体回复 field 底 ink 字。BASE 是全屏底 coat，垫在一切样式之下。
+BASE = Style(color=INK, bgcolor=FIELD)
+INVERTED = Style(bgcolor=INK, color=FIELD, bold=True)
+INK_STYLE = Style(color=INK)
+INK_BOLD = Style(color=INK, bold=True)
+INK_70_STYLE = Style(color=INK_70)
+INK_55_STYLE = Style(color=INK_55)
+INK_40_STYLE = Style(color=INK_40)
+INK_25_STYLE = Style(color=INK_25)
+
+# Markdown 统一主题：把 rich 默认 markdown.* 的彩色全部映射到 ink 系预混色。
+TTG_THEME = Theme(
+    {
+        "markdown.h1": INK_BOLD,
+        "markdown.h2": INK_BOLD,
+        "markdown.h3": INK_BOLD,
+        "markdown.h4": INK_BOLD,
+        "markdown.h5": INK_BOLD,
+        "markdown.h6": INK_BOLD,
+        "markdown.h7": Style(color=INK, italic=True),
+        "markdown.h1.border": INK_25_STYLE,
+        "markdown.paragraph": INK_STYLE,
+        "markdown.text": INK_STYLE,
+        "markdown.strong": INK_BOLD,
+        "markdown.em": Style(color=INK, italic=True),
+        "markdown.emph": Style(color=INK, italic=True),
+        "markdown.s": Style(color=INK_70, strike=True),
+        "markdown.link": Style(color=INK, underline=True),
+        "markdown.link_url": INK_70_STYLE,
+        "markdown.block_quote": INK_70_STYLE,
+        "markdown.list": INK_STYLE,
+        "markdown.item": INK_STYLE,
+        "markdown.item.bullet": INK_STYLE,
+        "markdown.item.number": INK_70_STYLE,
+        "markdown.hr": INK_25_STYLE,
+        "markdown.code": Style(bgcolor=FIELD_DEEP, color=INK),
+        "markdown.code_block": Style(bgcolor=FIELD_DEEP, color=INK),
+        "markdown.table.border": INK_25_STYLE,
+        "markdown.table.header": INVERTED,
+        "markdown.kbd": INK_BOLD,
+    }
+)
+
+
+class _TTGCodeTheme(PygmentsStyle):  # type: ignore[misc]
+    """单色代码主题：ink 字落 FIELD_DEEP 底，子 token 只加字重/斜体，不给彩色。
+
+    pygments 无 py.typed 标记且项目不新增声明依赖，基类按 Any 处理（import-untyped
+    与 misc 两处忽略）。Token 基色必须给 INK：rich 的 PygmentsSyntaxTheme 对无颜色
+    token 强制 #000000 黑字（实测），只给 bold/italic 会落成黑字而非单色 ink。
+    """
+
+    background_color = FIELD_DEEP
+    styles: ClassVar[dict[Any, str]] = {
+        Token: INK,
+        Comment: "italic",
+        Comment.Preproc: "bold",
+        Keyword: "bold",
+        Keyword.Type: "italic",
+        Name.Builtin: "bold",
+        Name.Function: "bold",
+        Name.Class: "bold",
+        Name.Decorator: "bold",
+        String: "italic",
+        Generic.Heading: "bold",
+        Generic.Subheading: "bold",
+        Generic.Emph: "italic",
+        Generic.Strong: "bold",
+    }
+
+
+# 错误母题：虚线框（承接 Web error-card dashed），直角纪律的虚线变体。
+# rich 15 的 Box 接收 8 行×4 列字符串（规格 §5.6 的 8 参数写法已按实测纠正）。
+_DASHED_BOX = box.Box("┌┄┬┐\n┆ ┆┆\n┆┄┼┆\n┆ ┆┆\n┆┄┼┆\n┆┄┼┆\n┆ ┆┆\n└┄┴┘\n")
+
+# 启动字符画（TTG 3 字母块画，规格 §4），每行显示宽度均不超过 60 列。
 _BANNER_ART: tuple[str, ...] = (
-    "   █████╗  ██████╗ ███████╗███╗   ██╗████████╗",
-    "  ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝",
-    "  ███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║",
-    "  ██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║",
-    "  ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║",
-    "  ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝",
+    "████████╗████████╗ ██████╗ ",
+    "╚══██╔══╝╚══██╔══╝██╔════╝ ",
+    "   ██║      ██║   ██║  ███╗",
+    "   ██║      ██║   ██║   ██║",
+    "   ██║      ██║   ╚██████╔╝",
+    "   ╚═╝      ╚═╝    ╚═════╝ ",
 )
 
 BANNER: str = "\n".join(_BANNER_ART)
-BANNER_MIN_WIDTH = 60
-VERSION_LINE: str = "AGENT 0.1.0 · 输入 /exit 或 /quit 退出 · /tools 查看工具"
+BANNER_MIN_WIDTH = 40
+VERSION_LINE: str = "TTG AGENT 0.1.0 · 输入 /exit 或 /quit 退出 · /tools 查看工具"
 INPUT_PROMPT = "› "
 CONFIRM_PROMPT = "允许执行? [y/N] "
 LIVE_REFRESH_PER_SECOND = 8.0
@@ -122,7 +239,7 @@ WELCOME_KEYS_HINT = (
 )
 SCREEN_BUSY_INPUT_HINT = "任务运行中…（Ctrl+C 可中断）"
 SCREEN_COMPACT_INPUT_HINT = "正在压缩上下文…（请稍候）"
-SCREEN_TITLE = "AGENT 0.1.0"
+SCREEN_TITLE = "TTG AGENT 0.1.0"
 _SCREEN_SCROLL_HINT = " │ PgUp/PgDn 滚动 · Enter 发送 · Ctrl+C 退出"
 _SCREEN_SCROLL_HINT_SHORT = " │ PgUp/PgDn 滚动 · Ctrl+C 退出"
 
@@ -168,6 +285,36 @@ class _ScreenBlock:
     cache_width: int = 0
 
 
+class _FieldScreen:
+    """全屏底 coat：把整屏（含空白/padding）垫上 FIELD 紫底 ink 字，无默认底缝隙。"""
+
+    def __init__(self, layout: Layout) -> None:
+        """保存待包装的全屏布局。"""
+        self._layout = layout
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        """渲染布局并把 BASE 垫在已有样式之下（control 段透传）。"""
+        yield from Segment.apply_style(console.render(self._layout, options), BASE)
+
+
+class _InvertedLines:
+    """整行反转包装：render_lines(style=反转, pad=True) 铺满整行宽（含 padding）。"""
+
+    def __init__(self, renderable: RenderableType) -> None:
+        """保存待整行反转的渲染对象。"""
+        self._renderable = renderable
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        """按当前宽度整行反转渲染（标题栏用）。"""
+        yield SegmentLines(
+            console.render_lines(self._renderable, options, style=INVERTED, pad=True)
+        )
+
+
 def _stdin_is_tty() -> bool:
     """判断标准输入是否连接到交互终端；无 stdin 或异常时按非 TTY 处理。"""
     try:
@@ -177,9 +324,9 @@ def _stdin_is_tty() -> bool:
 
 
 def banner_lines(width: int) -> list[str]:
-    """返回启动字符画行；终端宽度不足 60 列时降级为单行 ``AGENT`` 文字。"""
+    """返回启动字符画行；终端宽度不足 40 列时降级为单行 ``TTG AGENT`` 文字。"""
     if width < BANNER_MIN_WIDTH:
-        return ["AGENT"]
+        return ["TTG AGENT"]
     return BANNER.splitlines()
 
 
@@ -252,12 +399,19 @@ def format_error_message(code: str, message: str) -> str:
 
 
 def build_tools_table(specs: list[ToolSpec]) -> Table:
-    """构造 ``/tools`` 使用的工具表：名称、描述、权限与超时。"""
-    table = Table(title="可用工具", header_style="bold", show_lines=False)
-    table.add_column("名称", style="bold", no_wrap=True)
-    table.add_column("描述", overflow="fold")
-    table.add_column("权限", no_wrap=True)
-    table.add_column("超时", justify="right", no_wrap=True)
+    """构造 ``/tools`` 使用的工具表：名称、描述、权限与超时（直角框、表头反转）。"""
+    table = Table(
+        title="可用工具",
+        title_style=INK_BOLD,
+        box=box.SQUARE,
+        border_style=INK_25_STYLE,
+        header_style=INVERTED,
+        show_lines=False,
+    )
+    table.add_column("名称", style=INK_BOLD, no_wrap=True)
+    table.add_column("描述", style=INK_STYLE, overflow="fold")
+    table.add_column("权限", style=INK_70_STYLE, no_wrap=True)
+    table.add_column("超时", style=INK_70_STYLE, justify="right", no_wrap=True)
     for spec in specs:
         # 用 Text 包住单元格，避免工具描述里的方括号被当成 Rich 标记解析。
         table.add_row(
@@ -281,33 +435,31 @@ def build_tool_block(
     """构造工具调用块的富文本行。
 
     首行为两个空格缩进的状态符号、工具名与单行参数摘要；随后是最多四行结果
-    摘要（``├─`` 开头）与一行耗时（``└─`` 开头）。成功用绿色 ``⏺``；失败与
-    确认拒绝（``status=denied``）用红色 ``✗``，结果文本与耗时行标红，并在
-    耗时行附上 ``status`` 便于核对。
+    摘要（``├─`` 开头）与一行耗时（``└─`` 开头）。成功用反转盖章 ``⏺``（ink 底
+    field 字加粗）；失败与确认拒绝（``status=denied``）用 INK 加粗 ``✗``，结果
+    文本与耗时行标 INK，并在耗时行附上 ``status`` 便于核对。
     """
     summary = format_arguments_summary(arguments)
     symbol = SUCCESS_SYMBOL if ok else FAILURE_SYMBOL
-    symbol_style = "green" if ok else "bold red"
     first = Text(TOOL_INDENT)
-    first.append(symbol, style=symbol_style)
-    first.append(f" {name} ", style="bold")
-    first.append(summary)
+    first.append(f"{symbol} {name} ", style=INVERTED if ok else INK_BOLD)
+    first.append(summary, style=INK_70_STYLE)
     rows: list[Text] = [first]
 
-    result_style = "" if ok else "red"
+    result_style = INK_70_STYLE if ok else INK_STYLE
     result_lines = [] if not output.strip() else output.splitlines()[:TOOL_RESULT_LINES]
     for line in result_lines:
-        row = Text(f"{RESULT_INDENT}├─ ")
+        row = Text(f"{RESULT_INDENT}├─ ", style=INK_25_STYLE)
         row.append(line, style=result_style)
         rows.append(row)
 
     if ok:
         elapsed_text = f"{elapsed_ms} ms"
-        elapsed_style = "dim"
+        elapsed_style = INK_40_STYLE
     else:
         elapsed_text = f"{elapsed_ms} ms（status={status}）"
-        elapsed_style = "red"
-    last = Text(f"{RESULT_INDENT}└─ ")
+        elapsed_style = INK_STYLE
+    last = Text(f"{RESULT_INDENT}└─ ", style=INK_25_STYLE)
     last.append(elapsed_text, style=elapsed_style)
     rows.append(last)
     return rows
@@ -321,12 +473,30 @@ def _coerce_elapsed_ms(value: Any) -> int:
 
 
 def build_welcome_lines(width: int) -> list[Text]:
-    """构造全屏欢迎页文本行：字符画（窄宽降级）、版本行、命令与快捷键提示。"""
-    lines = [Text(line, style="bold cyan") for line in banner_lines(width)]
-    lines.append(Text(VERSION_LINE, style="dim"))
-    lines.append(Text(WELCOME_COMMANDS_HINT, style="dim"))
-    lines.append(Text(WELCOME_KEYS_HINT, style="dim"))
+    """构造全屏欢迎页文本行：字符画（窄宽降级）、波浪下划线、版本行与提示。"""
+    art = banner_lines(width)
+    lines = [Text(line, style=INK_BOLD) for line in art]
+    if width >= BANNER_MIN_WIDTH:
+        # 一笔不完美：字符画下的一笔波浪下划线（承接 Web 手绘母题，仅字符画显示时）。
+        art_width = max(cell_len(line) for line in art)
+        lines.append(Text("﹏" * (art_width // 2), style=INK_25_STYLE))
+    lines.append(Text(VERSION_LINE, style=INK_70_STYLE))
+    lines.append(Text(WELCOME_COMMANDS_HINT, style=INK_70_STYLE))
+    lines.append(Text(WELCOME_KEYS_HINT, style=INK_70_STYLE))
     return lines
+
+
+def _markdown(text: str) -> Markdown:
+    """统一 Markdown 渲染入口：TTG 代码主题让代码单色 ink 落 FIELD_DEEP 底。"""
+    # rich 运行时接受 pygments Style 子类作 code_theme（已验证），标注为 str 需 cast。
+    return Markdown(text, code_theme=cast(str, _TTGCodeTheme))
+
+
+def _error_panel(text: str) -> Panel:
+    """错误母题：虚线框（┄/┆）+ INK 字、INK_40 边框（承接 Web error-card dashed）。"""
+    return Panel(
+        Text(text, style=INK_STYLE), box=_DASHED_BOX, border_style=INK_40_STYLE
+    )
 
 
 def format_screen_title(*, model: str) -> str:
@@ -427,7 +597,7 @@ class TUI:
         self.agent = agent
         self.store = store
         self.config = config
-        self.console: Console = Console() if console is None else console
+        self.console: Console = Console(theme=TTG_THEME) if console is None else console
         self._read_line: Callable[[str], str] = (
             input if read_line is None else read_line
         )
@@ -466,16 +636,14 @@ class TUI:
         """写工具执行前向用户确认：展示工具名与完整参数，仅 ``y``/``yes`` 放行。
 
         行模式打印确认消息并从 ``read_line`` 读取一行；全屏模式把确认消息作为
-        黄色提示块加入对话区，输入框显示 ``允许执行? [y/N]`` 并读取单键。默认
+        反转提示块加入对话区，输入框显示 ``允许执行? [y/N]`` 并读取单键。默认
         拒绝：空输入、其它按键/文本、EOF 与 Ctrl+C 都返回 False。等待输入期间
         SIGINT 处理函数会抛出 KeyboardInterrupt，这里捕获并按拒绝处理。
         """
         if self.screen_mode:
             return self._screen_ask_confirm(spec, args)
         self._stop_live()
-        self.console.print(
-            Text(format_confirm_message(spec, args), style="bold yellow")
-        )
+        self.console.print(Text(format_confirm_message(spec, args), style=INVERTED))
         previous_phase = self._phase
         self._phase = "confirm"
         try:
@@ -516,7 +684,7 @@ class TUI:
             return await self._input_loop()
         except KeyboardInterrupt:
             if not self.screen_mode:
-                self._print("已退出。")
+                self._print("已退出。", style=INK_70)
             return 0
         finally:
             self._phase = "idle"
@@ -533,7 +701,7 @@ class TUI:
             try:
                 line = self._read_line(INPUT_PROMPT)
             except EOFError:
-                self._print("已退出。")
+                self._print("已退出。", style=INK_70)
                 return 0
             stripped = line.strip()
             if not stripped:
@@ -611,7 +779,7 @@ class TUI:
             self._turn_tokens = None
             self._screen_state = "idle"
             self._calling_tool_name = ""
-            self._append_block(Text("已中断当前任务。", style="yellow"))
+            self._append_block(Text("已中断当前任务。", style=INK_70))
             self._refresh_screen()
             return
         state = self._state
@@ -622,7 +790,7 @@ class TUI:
         state.pending_calls.clear()
         self._turn = 0
         self._turn_tokens = None
-        self._print("已中断当前任务。")
+        self._print("已中断当前任务。", style=INK_70)
         self._print_status()
 
     async def _handle_command(self, line: str) -> int | None:
@@ -673,7 +841,7 @@ class TUI:
             self._screen_state = "idle"
             self._emit_info(CLEAR_HINT)
             return
-        self._print(CLEAR_HINT)
+        self._print(CLEAR_HINT, style=INK_70)
         self._print_status()
 
     async def _handle_compact_command(self) -> None:
@@ -783,10 +951,10 @@ class TUI:
         reason = raw_reason if isinstance(raw_reason, str) else ""
         if reason == "cancelled":
             self._stop_live()
-            self._print("已中断当前任务。")
+            self._print("已中断当前任务。", style=INK_70)
         elif reason and reason != "completed":
             self._stop_live()
-            self._print(f"任务结束：{reason}。")
+            self._print(f"任务结束：{reason}。", style=INK_70)
         self._finalize_content()
         total = usage_total_tokens(data.get("usage"))
         if total is not None:
@@ -797,7 +965,7 @@ class TUI:
         self._print_status()
 
     def _handle_error(self, data: dict[str, Any]) -> None:
-        """处理 error：停止 Live、丢弃未定稿内容，红色输出错误码与原因。"""
+        """处理 error：停止 Live、丢弃未定稿内容，INK 加粗输出错误码与原因。"""
         self._stop_live()
         state = self._state
         state.reasoning = ""
@@ -809,7 +977,7 @@ class TUI:
         self._turn_tokens = None
         code = str(data.get("code", "internal_error"))
         message = str(data.get("message", ""))
-        self.console.print(Text(format_error_message(code, message), style="bold red"))
+        self.console.print(Text(format_error_message(code, message), style=INK_BOLD))
         self._print_status()
 
     def _finalize_content(self) -> None:
@@ -819,22 +987,22 @@ class TUI:
         if not state.reasoning_printed:
             state.reasoning_printed = True
             if state.reasoning.strip():
-                self.console.print(Text(f"思考：{state.reasoning}", style="dim"))
+                self.console.print(Text(f"思考：{state.reasoning}", style=INK_55_STYLE))
         if not state.answer_printed:
             state.answer_printed = True
             if state.answer.strip():
-                self.console.print(Markdown(state.answer))
+                self.console.print(_markdown(state.answer))
 
     def _build_live_renderable(self) -> Group:
-        """构造 Live 区域内容：状态栏、暗色思考文本与流式回答正文。"""
+        """构造 Live 区域内容：状态栏、弱色思考文本与流式回答正文。"""
         state = self._state
         items: list[RenderableType] = [self._status_text()]
         if state.reasoning:
-            items.append(Text(f"思考：{state.reasoning}", style="dim"))
+            items.append(Text(f"思考：{state.reasoning}", style=INK_55_STYLE))
         if state.answer:
             items.append(Text(state.answer))
         elif not state.reasoning:
-            items.append(Text("思考中…", style="dim"))
+            items.append(Text("思考中…", style=INK_55_STYLE))
         return Group(*items)
 
     def _start_live(self) -> None:
@@ -869,8 +1037,8 @@ class TUI:
     def _print_startup(self) -> None:
         """打印启动字符画（窄终端降级）、版本提示与初始状态栏。"""
         for line in banner_lines(self.console.width):
-            self.console.print(Text(line, style="bold cyan"))
-        self.console.print(Text(VERSION_LINE, style="dim"))
+            self.console.print(Text(line, style=INK_BOLD))
+        self.console.print(Text(VERSION_LINE, style=INK_70))
         self._print_status()
 
     def _history_items(self, session_id: str) -> list[tuple[str, str]]:
@@ -895,7 +1063,7 @@ class TUI:
             if role == "user":
                 self._print(f"› {content}")
             else:
-                self.console.print(Markdown(content))
+                self.console.print(_markdown(content))
 
     def _status_text(self) -> Text:
         """按当前界面状态构造状态栏富文本。"""
@@ -918,10 +1086,10 @@ class TUI:
         self.console.print(Text(text, style=style))
 
     def _print_error(self, message: str) -> None:
-        """以红色打印带“错误：”前缀的错误信息。"""
-        self.console.print(Text(f"错误：{message}", style="bold red"))
+        """以 INK 加粗打印带“错误：”前缀的错误信息（行模式无框）。"""
+        self.console.print(Text(f"错误：{message}", style=INK_BOLD))
 
-    def _emit_info(self, text: str, *, style: str = "") -> None:
+    def _emit_info(self, text: str, *, style: str = INK_70) -> None:
         """输出普通提示：行模式打印一行，全屏模式加入对话区作为提示块并刷新。"""
         if self.screen_mode:
             self._append_block(Text(text, style=style))
@@ -930,12 +1098,12 @@ class TUI:
             self._print(text, style=style)
 
     def _emit_error_text(self, text: str) -> None:
-        """以红色输出完整错误文本（调用方已带“错误：”前缀或错误码）。"""
+        """输出完整错误文本：全屏虚线框，行模式 INK 加粗（调用方已带前缀或错误码）。"""
         if self.screen_mode:
-            self._append_block(Text(text, style="bold red"))
+            self._append_block(_error_panel(text))
             self._refresh_screen()
         else:
-            self.console.print(Text(text, style="bold red"))
+            self.console.print(Text(text, style=INK_BOLD))
 
     def _emit_renderable(self, renderable: RenderableType) -> None:
         """输出富文本块（如 /tools 表格）：行模式打印，全屏模式加入对话区。"""
@@ -968,16 +1136,21 @@ class TUI:
                     renderable=Text(
                         "[警告] 权限模式 full：已取消工作区路径与 Shell 白名单限制，"
                         "模型可访问本机任意路径，请谨慎使用。",
-                        style="bold yellow",
+                        style=INK_BOLD,
                     )
                 )
             )
         self._screen_stream_block = None
         self._scroll_offset = 0
 
-    def _append_block(self, renderable: RenderableType) -> _ScreenBlock:
-        """向全屏对话区追加一个块（不立即刷新）；返回块对象以便流式更新。"""
-        block = _ScreenBlock(renderable=renderable)
+    def _append_block(
+        self, renderable: RenderableType, kind: str = "block"
+    ) -> _ScreenBlock:
+        """向全屏对话区追加一个块（不立即刷新）；返回块对象以便流式更新。
+
+        ``kind="user"`` 的块整行反转（用户归属/激活），其余块 field 底 ink 字。
+        """
+        block = _ScreenBlock(renderable=renderable, kind=kind)
         self._blocks.append(block)
         return block
 
@@ -992,7 +1165,12 @@ class TUI:
         else:
             renderable = Text("")
         options = self.console.options.update_width(width)
-        lines = self.console.render_lines(renderable, options, pad=False)
+        if block.kind == "user":
+            lines = self.console.render_lines(
+                renderable, options, style=INVERTED, pad=True
+            )
+        else:
+            lines = self.console.render_lines(renderable, options, pad=False)
         block.cache = lines
         block.cache_width = width
         return lines
@@ -1022,16 +1200,18 @@ class TUI:
         return lines[start:end]
 
     def _input_inner_width(self) -> int:
-        """输入框内可显示列数：终端宽度减去圆角边框 2 列与左右内边距 2 列。"""
+        """输入框内可显示列数：终端宽度减去直角边框 2 列与左右内边距 2 列。"""
         return max(1, self.console.width - 4)
 
-    def _render_title(self) -> Text:
-        """顶部 1 行标题栏：AGENT 版本与模型名。"""
-        return Text(
-            format_screen_title(model=self.config.model),
-            style="bold",
-            no_wrap=True,
-            overflow="ellipsis",
+    def _render_title(self) -> _InvertedLines:
+        """顶部 1 行标题栏：TTG AGENT 版本与模型名，整行反转铺满。"""
+        return _InvertedLines(
+            Text(
+                format_screen_title(model=self.config.model),
+                style=INVERTED,
+                no_wrap=True,
+                overflow="ellipsis",
+            )
         )
 
     def _render_viewport(self) -> SegmentLines:
@@ -1039,46 +1219,52 @@ class TUI:
         return SegmentLines(self._visible_lines(), new_lines=True)
 
     def _render_input(self) -> Panel:
-        """底部 3 行圆角输入框：确认提示、任务运行中提示或输入编辑行。"""
+        """底部 3 行直角输入框：确认提示、任务运行中提示或输入编辑行。"""
         content: Text
+        border: Style
+        style: Style | str = "none"
         if self._confirm_prompt:
             content = Text(
                 f"{CONFIRM_PROMPT}▌",
-                style="bold yellow",
+                style=INVERTED,
                 no_wrap=True,
                 overflow="ellipsis",
             )
-            border = "yellow"
+            # rich Panel 把 style 叠加进 border_style（style + border_style），确认框
+            # 为 ink 底，边框须显式 bgcolor=FIELD 才保持 INK 紫底可见（实测纠正）。
+            border = Style(color=INK, bgcolor=FIELD)
+            style = Style(bgcolor=INK)
         elif self._phase == "running":
             content = Text(
                 SCREEN_BUSY_INPUT_HINT,
-                style="dim",
+                style=INK_55_STYLE,
                 no_wrap=True,
                 overflow="ellipsis",
             )
-            border = "dim"
+            border = INK_40_STYLE
         elif self._screen_state == "compacting":
             content = Text(
                 SCREEN_COMPACT_INPUT_HINT,
-                style="dim",
+                style=INK_55_STYLE,
                 no_wrap=True,
                 overflow="ellipsis",
             )
-            border = "dim"
+            border = INK_40_STYLE
         else:
             line = render_input_line(
                 self._input_buffer,
                 self._input_cursor,
                 self._input_inner_width(),
             )
-            content = Text(line, no_wrap=True, overflow="ellipsis")
-            border = "cyan"
+            content = Text(line, style=INK_STYLE, no_wrap=True, overflow="ellipsis")
+            border = INK_STYLE
         return Panel(
             content,
-            box=box.ROUNDED,
+            box=box.SQUARE,
             height=3,
             padding=(0, 1),
             border_style=border,
+            style=style,
         )
 
     def _render_status(self) -> Group:
@@ -1094,10 +1280,21 @@ class TUI:
             tokens=self._total_tokens,
             width=self.console.width,
         )
-        return Group(
-            Text(line1, style="bold", no_wrap=True, overflow="ellipsis"),
-            Text(line2, no_wrap=True, overflow="ellipsis"),
-        )
+        label, sep, rest = line1.partition(" │ ")
+        text1 = Text(no_wrap=True, overflow="ellipsis")
+        label_style = INK_55_STYLE if self._screen_state == "idle" else INK_BOLD
+        text1.append(label, style=label_style)
+        if sep:
+            text1.append(sep + rest, style=INK_70_STYLE)
+        text2 = Text(no_wrap=True, overflow="ellipsis")
+        for hint in (_SCREEN_SCROLL_HINT, _SCREEN_SCROLL_HINT_SHORT):
+            if line2.endswith(hint):
+                text2.append(line2[: -len(hint)], style=INK_70_STYLE)
+                text2.append(hint, style=INK_55_STYLE)
+                break
+        else:
+            text2.append(line2, style=INK_70_STYLE)
+        return Group(text1, text2)
 
     def _render_screen(self) -> Layout:
         """构造全屏布局：标题 1 行、对话区 ratio=1、输入框 3 行、状态栏 2 行。"""
@@ -1110,6 +1307,10 @@ class TUI:
         )
         return layout
 
+    def _render_screen_coat(self) -> _FieldScreen:
+        """全屏底 coat 包装：Live 与纯文本快照共用，整屏铺 FIELD 无默认底缝隙。"""
+        return _FieldScreen(self._render_screen())
+
     def render_screen_text(self) -> str:
         """把当前全屏画面渲染为无样式纯文本快照（测试与调试用，不写真实终端）。"""
         buffer = io.StringIO()
@@ -1121,7 +1322,7 @@ class TUI:
             color_system=None,
             legacy_windows=False,
         )
-        console.print(self._render_screen())
+        console.print(self._render_screen_coat())
         return buffer.getvalue()
 
     def _refresh_screen(self) -> None:
@@ -1148,9 +1349,9 @@ class TUI:
         """全屏模式回放会话历史：用户/助手文本作为对话块，跳过工具与系统消息。"""
         for role, content in self._history_items(session_id):
             if role == "user":
-                self._append_block(Text(f"› {content}", style="bold"))
+                self._append_block(Text(f"› {content}", style=INVERTED), kind="user")
             else:
-                self._append_block(Markdown(content))
+                self._append_block(_markdown(content))
 
     # ------------------------------------------------------------------
     # 全屏客户端模式：输入编辑、历史、滚动与按键分发
@@ -1244,7 +1445,7 @@ class TUI:
         self._refresh_screen()
         if stripped.startswith("/"):
             return await self._handle_command(stripped)
-        self._append_block(Text(f"› {stripped}", style="bold"))
+        self._append_block(Text(f"› {stripped}", style=INVERTED), kind="user")
         self._refresh_screen()
         await self._run_task(stripped)
         self._scroll_offset = 0
@@ -1318,14 +1519,14 @@ class TUI:
         """进入全屏客户端模式：初始化视图与持久 Live，运行按键循环，退出恢复终端。"""
         self._init_screen_session(restored)
         live = Live(
-            self._render_screen(),
+            self._render_screen_coat(),
             console=self.console,
             screen=True,
             refresh_per_second=LIVE_REFRESH_PER_SECOND,
             auto_refresh=True,
             redirect_stdout=False,
             redirect_stderr=False,
-            get_renderable=self._render_screen,
+            get_renderable=self._render_screen_coat,
         )
         self._screen_live = live
         try:
@@ -1399,7 +1600,7 @@ class TUI:
         self._refresh_screen()
 
     def _screen_sync_stream(self) -> None:
-        """创建或更新当前流式块（推理 dim + 正文纯文本），使其缓存失效。"""
+        """创建或更新当前流式块（推理弱色 + 正文纯文本），使其缓存失效。"""
         block = self._screen_stream_block
         if block is None:
             block = _ScreenBlock()
@@ -1410,21 +1611,21 @@ class TUI:
         block.cache_width = 0
 
     def _screen_stream_renderable(self) -> RenderableType:
-        """构造流式阶段块内容：思考 dim、正文纯文本；尚无内容时提示思考中。"""
+        """构造流式阶段块内容：思考弱色、正文纯文本；尚无内容时提示思考中。"""
         state = self._state
         parts: list[RenderableType] = []
         if state.reasoning:
-            parts.append(Text(f"思考：{state.reasoning}", style="dim"))
+            parts.append(Text(f"思考：{state.reasoning}", style=INK_55_STYLE))
         if state.answer:
             parts.append(Text(state.answer))
         if not parts:
-            return Text("思考中…", style="dim")
+            return Text("思考中…", style=INK_55_STYLE)
         if len(parts) == 1:
             return parts[0]
         return Group(*parts)
 
     def _screen_finalize_stream(self) -> None:
-        """把流式块定稿：推理保持 dim、正文改为 Markdown；空内容块直接移除。"""
+        """把流式块定稿：推理保持弱色、正文改为 Markdown；空内容块直接移除。"""
         block = self._screen_stream_block
         if block is None:
             return
@@ -1435,9 +1636,9 @@ class TUI:
             return
         parts: list[RenderableType] = []
         if state.reasoning.strip():
-            parts.append(Text(f"思考：{state.reasoning}", style="dim"))
+            parts.append(Text(f"思考：{state.reasoning}", style=INK_55_STYLE))
         if state.answer.strip():
-            parts.append(Markdown(state.answer))
+            parts.append(_markdown(state.answer))
         block.renderable = parts[0] if len(parts) == 1 else Group(*parts)
         block.cache = None
         block.cache_width = 0
@@ -1478,9 +1679,9 @@ class TUI:
         raw_reason = data.get("reason")
         reason = raw_reason if isinstance(raw_reason, str) else ""
         if reason == "cancelled":
-            self._append_block(Text("已中断当前任务。", style="yellow"))
+            self._append_block(Text("已中断当前任务。", style=INK_70))
         elif reason and reason != "completed":
-            self._append_block(Text(f"任务结束：{reason}。", style="yellow"))
+            self._append_block(Text(f"任务结束：{reason}。", style=INK_70))
         total = usage_total_tokens(data.get("usage"))
         if total is not None:
             self._total_tokens += total
@@ -1492,11 +1693,11 @@ class TUI:
         self._refresh_screen()
 
     def _screen_error(self, data: dict[str, Any]) -> None:
-        """全屏模式处理 error：丢弃未定稿流式块，追加红色错误块并回到就绪状态。"""
+        """全屏模式处理 error：丢弃未定稿流式块，追加虚线错误块并回到就绪状态。"""
         self._screen_discard_stream()
         code = str(data.get("code", "internal_error"))
         message = str(data.get("message", ""))
-        self._append_block(Text(format_error_message(code, message), style="bold red"))
+        self._append_block(_error_panel(format_error_message(code, message)))
         self._state.pending_calls.clear()
         self._turn = 0
         self._turn_tokens = None
@@ -1505,9 +1706,9 @@ class TUI:
         self._refresh_screen()
 
     def _screen_ask_confirm(self, spec: ToolSpec, args: dict[str, Any]) -> bool:
-        """全屏模式确认：黄色提示块 + 输入框 ``允许执行? [y/N]``，单键 y/Y 放行。"""
+        """全屏模式确认：反转提示块 + 输入框 ``允许执行? [y/N]``，单键 y/Y 放行。"""
         self._append_block(
-            Text(format_confirm_message(spec, args), style="bold yellow")
+            Text(format_confirm_message(spec, args), style=INVERTED), kind="user"
         )
         previous_phase = self._phase
         self._phase = "confirm"

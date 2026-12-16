@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import signal
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -23,7 +24,10 @@ from typing import Any
 import pytest
 from conftest import FakeModel, make_usage
 from rich.cells import cell_len
-from rich.console import Console
+from rich.color import Color
+from rich.color_triplet import ColorTriplet
+from rich.console import Console, Group
+from rich.style import Style
 
 from agent.config import Config
 from agent.events import Event
@@ -36,12 +40,28 @@ from agent.tui import (
     ARG_SUMMARY_LIMIT,
     BANNER,
     CONFIRM_PROMPT,
+    FIELD,
+    FIELD_DEEP,
+    INK,
+    INK_08,
+    INK_14,
+    INK_25,
+    INK_40,
+    INK_55,
+    INK_70,
     INPUT_PROMPT,
+    INV_55,
+    INV_70,
+    INVERTED,
     TOOL_RESULT_LINES,
+    TTG_THEME,
     TUI,
     VERSION_LINE,
+    _markdown,
     banner_lines,
     build_tool_block,
+    build_tools_table,
+    build_welcome_lines,
     format_arguments_summary,
     format_confirm_message,
     format_error_message,
@@ -358,25 +378,110 @@ def seed_session(
             store.append_message(session_id, message)
 
 
+def _as_style(style: object) -> Style:
+    """把 span.style（str 或 Style）规范为 Style，便于断言颜色属性。"""
+    return style if isinstance(style, Style) else Style.parse(str(style))
+
+
+def _is_ink(style: object) -> bool:
+    """判断样式前景是否为 INK 主墨（#FFCDD8）。"""
+    color = _as_style(style).color
+    return (
+        color is not None and color.get_truecolor() == Color.parse(INK).get_truecolor()
+    )
+
+
+def _is_ink_bold(style: object) -> bool:
+    """判断样式是否为 INK 加粗（失败标记）。"""
+    return _is_ink(style) and bool(_as_style(style).bold)
+
+
+def _ansi_truecolors(ansi: str) -> set[ColorTriplet]:
+    """提取 ANSI 真彩前景/背景三元组集合。"""
+    out: set[ColorTriplet] = set()
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", ansi):
+        params = match.group(1).split(";")
+        for i, p in enumerate(params):
+            if p in ("38", "48") and i + 4 < len(params) and params[i + 1] == "2":
+                out.add(
+                    ColorTriplet(
+                        int(params[i + 2]), int(params[i + 3]), int(params[i + 4])
+                    )
+                )
+    return out
+
+
+def _ansi_fg_bg(ansi: str) -> tuple[set[ColorTriplet], set[ColorTriplet]]:
+    """分别提取 ANSI 真彩前景（38）与背景（48）三元组集合。"""
+    fg: set[ColorTriplet] = set()
+    bg: set[ColorTriplet] = set()
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", ansi):
+        params = match.group(1).split(";")
+        for i, p in enumerate(params):
+            if i + 4 < len(params) and params[i + 1] == "2":
+                triplet = ColorTriplet(
+                    int(params[i + 2]), int(params[i + 3]), int(params[i + 4])
+                )
+                if p == "38":
+                    fg.add(triplet)
+                elif p == "48":
+                    bg.add(triplet)
+    return fg, bg
+
+
+def _sgr_attributes(ansi: str) -> set[str]:
+    """提取 SGR 属性码（跳过真彩子参数），用于断言无 dim/标准状态色。"""
+    attrs: set[str] = set()
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", ansi):
+        params = match.group(1).split(";") if match.group(1) else ["0"]
+        i = 0
+        while i < len(params):
+            if (
+                params[i] in ("38", "48")
+                and i + 1 < len(params)
+                and params[i + 1] == "2"
+            ):
+                i += 5
+                continue
+            attrs.add(params[i])
+            i += 1
+    return attrs
+
+
+def _truecolor_console(width: int = 100) -> tuple[Console, io.StringIO]:
+    """构造真彩 Console（_environ={} 绕过 DSH 进程 NO_COLOR），供颜色断言。"""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        force_terminal=True,
+        width=width,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+    return console, buffer
+
+
 # ---------------------------------------------------------------------------
 # 纯格式函数：字符画、状态栏、参数摘要、工具块与提示文本
 # ---------------------------------------------------------------------------
 
 
 def test_banner_lines_within_60_columns_and_degrade_on_narrow_width() -> None:
-    """BANNER 每行不超过 60 列；窄终端（宽度 < 60）降级为一行 AGENT。"""
+    """BANNER 每行不超过 60 列；窄终端（宽度 < 40）降级为一行 TTG AGENT。"""
     lines = BANNER.splitlines()
     assert len(lines) == 6
     assert all(cell_len(line) <= 60 for line in lines)
     assert all(line.strip() for line in lines)
     assert banner_lines(100) == lines
-    assert banner_lines(60) == lines
-    assert banner_lines(59) == ["AGENT"]
-    assert banner_lines(40) == ["AGENT"]
+    assert banner_lines(40) == lines
+    assert banner_lines(39) == ["TTG AGENT"]
+    assert banner_lines(30) == ["TTG AGENT"]
 
 
 def test_version_line_mentions_exit_hint() -> None:
     """版本行包含 /exit 退出提示，且宽度不超过 60 列。"""
+    assert "TTG AGENT" in VERSION_LINE
     assert "/exit" in VERSION_LINE
     assert cell_len(VERSION_LINE) <= 60
 
@@ -470,8 +575,8 @@ def test_tool_block_limits_result_lines_and_truncates_arguments() -> None:
     ]
 
 
-def test_tool_block_failure_marks_red_and_denied() -> None:
-    """失败与确认拒绝显示为红色 ✗ 块，结果与耗时行标红并附 status。"""
+def test_tool_block_failure_marks_ink_bold_and_denied() -> None:
+    """失败与确认拒绝显示为 INK 加粗 ✗ 块，结果与耗时行标 INK 并附 status。"""
     rows = build_tool_block(
         name="file_write",
         arguments={"path": "a.txt", "content": "x"},
@@ -484,9 +589,109 @@ def test_tool_block_failure_marks_red_and_denied() -> None:
     assert plain[0] == '  ✗ file_write {"path": "a.txt", "content": "x"}'
     assert plain[1] == "    ├─ 用户拒绝执行写工具：file_write"
     assert plain[2] == "    └─ 0 ms（status=denied）"
-    assert any("red" in str(span.style) for span in rows[0].spans)
-    assert any("red" in str(span.style) for span in rows[1].spans)
-    assert any("red" in str(span.style) for span in rows[2].spans)
+    # 失败标记：首行 ✗ name 段 INK 加粗，结果/耗时行 INK（不再红）
+    assert any(_is_ink_bold(span.style) for span in rows[0].spans)
+    assert any(_is_ink(span.style) for span in rows[1].spans)
+    assert any(_is_ink(span.style) for span in rows[2].spans)
+    assert not any("red" in str(span.style) for row in rows for span in row.spans)
+
+
+def test_tool_block_success_stamps_inverted() -> None:
+    """成功工具块：⏺ name 反转盖章，args INK_70、树符 INK_25、耗时 INK_40。"""
+    rows = build_tool_block(
+        name="file_read",
+        arguments={"path": "a.txt"},
+        ok=True,
+        status="ok",
+        output="第一行",
+        elapsed_ms=12,
+    )
+    assert rows[0].plain == '  ⏺ file_read {"path": "a.txt"}'
+    # 首行 ⏺ name 段反转盖章：ink 底 field 字加粗
+    assert _as_style(rows[0].spans[0].style) == INVERTED
+    # 结果行树符 INK_25（Text 基样式）、内容 INK_70；耗时行内容 INK_40
+    tree = _as_style(rows[1].style)
+    assert tree.color is not None
+    assert tree.color.get_truecolor() == Color.parse(INK_25).get_truecolor()
+    content = _as_style(rows[1].spans[0].style)
+    assert content.color is not None
+    assert content.color.get_truecolor() == Color.parse(INK_70).get_truecolor()
+    elapsed = _as_style(rows[2].spans[0].style)
+    assert elapsed.color is not None
+    assert elapsed.color.get_truecolor() == Color.parse(INK_40).get_truecolor()
+
+
+def test_two_color_discipline_constructors() -> None:
+    """双色纪律：构造器 span 不含状态色名，渲染真彩只来自调色板，无 dim/标准色。"""
+    forbidden = ("green", "red", "yellow", "cyan", "blue", "magenta")
+    ok_rows = build_tool_block(
+        name="file_read",
+        arguments={"path": "a.txt"},
+        ok=True,
+        status="ok",
+        output="第一行",
+        elapsed_ms=12,
+    )
+    fail_rows = build_tool_block(
+        name="file_write",
+        arguments={"path": "a.txt"},
+        ok=False,
+        status="denied",
+        output="用户拒绝执行写工具：file_write",
+        elapsed_ms=0,
+    )
+    welcome = build_welcome_lines(100)
+    for row in [*ok_rows, *fail_rows, *welcome]:
+        for span in row.spans:
+            assert not any(name in str(span.style).lower() for name in forbidden)
+    console, buffer = _truecolor_console()
+    console.print(Group(*ok_rows))
+    console.print(Group(*fail_rows))
+    console.print(Group(*welcome))
+    console.print(build_tools_table(make_custom_registry().specs()))
+    ansi = buffer.getvalue()
+    palette = {
+        Color.parse(h).get_truecolor()
+        for h in (
+            FIELD,
+            FIELD_DEEP,
+            INK,
+            INK_70,
+            INK_55,
+            INK_40,
+            INK_25,
+            INK_14,
+            INK_08,
+            INV_70,
+            INV_55,
+        )
+    }
+    assert _ansi_truecolors(ansi) <= palette
+    attrs = _sgr_attributes(ansi)
+    assert "2" not in attrs  # 无 dim 弱显
+    standard = {
+        str(n)
+        for n in (*range(30, 38), *range(40, 48), *range(90, 98), *range(100, 108))
+    }
+    assert not (attrs & standard)  # 无标准 16 色状态色
+
+
+def test_markdown_code_block_monochrome_ink_on_field_deep() -> None:
+    """代码块单色：前景只有 INK、背景只有 FIELD_DEEP，无语法彩虹色。"""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        force_terminal=True,
+        width=60,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+        theme=TTG_THEME,
+    )
+    console.print(_markdown("```python\ndef f(x):\n    return x + 1\n```"))
+    fg, bg = _ansi_fg_bg(buffer.getvalue())
+    assert fg == {Color.parse(INK).get_truecolor()}
+    assert bg == {Color.parse(FIELD_DEEP).get_truecolor()}
 
 
 def test_confirm_and_error_message_formats() -> None:
@@ -527,12 +732,12 @@ async def test_startup_prints_banner_version_and_initial_status(tmp_path: Path) 
 
 
 async def test_narrow_console_degrades_banner(tmp_path: Path) -> None:
-    """console.width < 60 时不打印字符画，降级为单行 AGENT 文字并保留状态栏。"""
-    with harness(tmp_path, inputs=["/exit"], width=50) as h:
+    """console.width < 40 时不打印字符画，降级为单行 TTG AGENT 文字并保留状态栏。"""
+    with harness(tmp_path, inputs=["/exit"], width=39) as h:
         code = await h.tui.run()
         out = h.output.getvalue()
     assert code == 0
-    assert "AGENT" in out
+    assert "TTG AGENT" in out
     assert "█████" not in out
     assert "模型 fake-model" in out
     assert "权限 workspace" in out
@@ -545,7 +750,7 @@ async def test_narrow_console_degrades_banner(tmp_path: Path) -> None:
 
 
 async def test_direct_answer_streams_and_renders_markdown(tmp_path: Path) -> None:
-    """直接回答：思考暗色单独显示，正文按 Markdown 定稿，done.usage 计入累计 token。"""
+    """直接回答：思考弱色单独显示，正文按 Markdown 定稿，done.usage 计入累计 token。"""
     scripts = [
         stream_script(
             reasoning=("先想一想",),
@@ -1209,12 +1414,12 @@ async def test_compact_after_clear_reports_no_session(tmp_path: Path) -> None:
     ],
     ids=["complete-exhausted", "empty-summary"],
 )
-async def test_compact_model_error_prints_red_error_and_keeps_loop(
+async def test_compact_model_error_prints_ink_error_and_keeps_loop(
     tmp_path: Path,
     complete_script: list[str],
     expected_fragments: tuple[str, ...],
 ) -> None:
-    """压缩失败（ModelError）：红色打印错误、存储不变，继续输入循环并可 /exit。"""
+    """压缩失败（ModelError）：INK 加粗打印错误、存储不变，继续输入循环并可 /exit。"""
     session_id = "compact-error1"
     original_messages = [
         {"role": "user", "content": "旧问题"},
@@ -1408,7 +1613,7 @@ async def test_restore_missing_session_returns_one(tmp_path: Path) -> None:
         stored = h.store.get_conversation("missing-session")
     assert code == 1
     assert "错误：会话不存在：missing-session" in out
-    assert "AGENT" not in out
+    assert "TTG AGENT" not in out
     assert "› " not in out
     assert stored is None
     assert h.model.calls == []
@@ -1433,7 +1638,7 @@ async def test_empty_session_id_starts_new_session(tmp_path: Path) -> None:
 
 
 async def test_error_event_prints_code_and_message(tmp_path: Path) -> None:
-    """错误事件：红色输出错误码与原因（StringIO 下只断言文本），不更新累计 token。"""
+    """错误事件：INK 加粗输出错误码与原因（StringIO 只断言文本），不更新累计 token。"""
     config = replace(make_config(tmp_path), api_key="")
     with harness(tmp_path, config=config, inputs=["你好", "/exit"]) as h:
         code = await h.tui.run()

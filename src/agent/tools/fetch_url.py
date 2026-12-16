@@ -22,7 +22,7 @@ from agent.registry import tool
 __all__ = ["FETCH_MAX_BYTES", "USER_AGENT", "fetch_url"]
 
 FETCH_MAX_BYTES = 512 * 1024
-USER_AGENT = "agent-platform/0.1"
+USER_AGENT = "ttg-agent/0.1"
 
 _TRUNCATE_MARKER = "...[网页内容超过 512 KB，已截断]..."
 _EMPTY_TEXT = "（页面无正文）"

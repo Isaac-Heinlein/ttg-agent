@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import signal
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -21,7 +22,11 @@ from typing import Any
 import pytest
 from conftest import FakeModel, make_usage
 from rich.cells import cell_len
-from rich.console import Console
+from rich.color import Color
+from rich.color_triplet import ColorTriplet
+from rich.console import Console, Group
+from rich.style import Style
+from rich.text import Text
 
 from agent.config import Config
 from agent.events import Event
@@ -51,9 +56,25 @@ from agent.storage import SQLiteStore
 from agent.tui import (
     CLEAR_HINT,
     CONFIRM_PROMPT,
+    FIELD,
+    FIELD_DEEP,
+    INK,
+    INK_08,
+    INK_14,
+    INK_25,
+    INK_40,
+    INK_55,
+    INK_70,
+    INV_55,
+    INV_70,
+    INVERTED,
     SCREEN_BUSY_INPUT_HINT,
     SCREEN_COMPACT_INPUT_HINT,
+    TTG_THEME,
     TUI,
+    _error_panel,
+    _markdown,
+    build_tool_block,
     build_welcome_lines,
     format_screen_status_lines,
     format_screen_title,
@@ -418,9 +439,89 @@ def assert_layout_intact(snap: str, *, width: int, height: int) -> None:
     lines = snap.splitlines()
     assert len(lines) == height
     assert all(cell_len(line) <= width for line in lines)
-    assert lines[-5].startswith("╭")
+    assert lines[-5].startswith("┌")
     assert lines[-4].startswith("│")
-    assert lines[-3].startswith("╰")
+    assert lines[-3].startswith("└")
+
+
+def _as_style(style: object) -> Style:
+    """把 span.style（str 或 Style）规范为 Style，便于断言颜色属性。"""
+    return style if isinstance(style, Style) else Style.parse(str(style))
+
+
+def _ansi_truecolors(ansi: str) -> set[ColorTriplet]:
+    """提取 ANSI 真彩前景/背景三元组集合。"""
+    out: set[ColorTriplet] = set()
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", ansi):
+        params = match.group(1).split(";")
+        for i, p in enumerate(params):
+            if p in ("38", "48") and i + 4 < len(params) and params[i + 1] == "2":
+                out.add(
+                    ColorTriplet(
+                        int(params[i + 2]), int(params[i + 3]), int(params[i + 4])
+                    )
+                )
+    return out
+
+
+def _sgr_attributes(ansi: str) -> set[str]:
+    """提取 SGR 属性码（跳过真彩子参数），用于断言无 dim/标准状态色。"""
+    attrs: set[str] = set()
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", ansi):
+        params = match.group(1).split(";") if match.group(1) else ["0"]
+        i = 0
+        while i < len(params):
+            if (
+                params[i] in ("38", "48")
+                and i + 1 < len(params)
+                and params[i + 1] == "2"
+            ):
+                i += 5
+                continue
+            attrs.add(params[i])
+            i += 1
+    return attrs
+
+
+def _truecolor_console(
+    width: int = 100, height: int = 30
+) -> tuple[Console, io.StringIO]:
+    """构造真彩 Console（_environ={} 绕过 DSH 进程 NO_COLOR），供颜色断言。
+
+    带 TTG_THEME 与生产 TUI.console 一致，保证 Markdown 走 ink 系而非 rich 默认彩色。
+    """
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        force_terminal=True,
+        width=width,
+        height=height,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+        theme=TTG_THEME,
+    )
+    return console, buffer
+
+
+def _palette() -> set[ColorTriplet]:
+    """field/ink 双色预混调色板的真彩三元组集合。"""
+    return {
+        Color.parse(h).get_truecolor()
+        for h in (
+            FIELD,
+            FIELD_DEEP,
+            INK,
+            INK_70,
+            INK_55,
+            INK_40,
+            INK_25,
+            INK_14,
+            INK_08,
+            INV_70,
+            INV_55,
+        )
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -508,10 +609,13 @@ def test_format_screen_status_lines_states_and_width() -> None:
 
 def test_format_screen_title_and_welcome_lines() -> None:
     """标题含产品名与模型；欢迎页含字符画、版本行、命令与快捷键提示。"""
-    assert format_screen_title(model="fake-model") == "AGENT 0.1.0 │ 模型 fake-model"
+    assert (
+        format_screen_title(model="fake-model") == "TTG AGENT 0.1.0 │ 模型 fake-model"
+    )
     wide = build_welcome_lines(100)
     wide_text = "\n".join(line.plain for line in wide)
     assert "█████" in wide_text
+    assert "﹏" in wide_text  # 一笔不完美波浪下划线
     for expected in (
         "/tools",
         "/thinking",
@@ -524,9 +628,11 @@ def test_format_screen_title_and_welcome_lines() -> None:
         "Ctrl+C",
     ):
         assert expected in wide_text
-    narrow = build_welcome_lines(40)
-    assert narrow[0].plain == "AGENT"
-    assert "█████" not in "\n".join(line.plain for line in narrow)
+    narrow = build_welcome_lines(30)
+    assert narrow[0].plain == "TTG AGENT"
+    narrow_text = "\n".join(line.plain for line in narrow)
+    assert "█████" not in narrow_text
+    assert "﹏" not in narrow_text  # 降级时无波浪线
 
 
 def test_render_input_line_editing_and_horizontal_scroll() -> None:
@@ -736,14 +842,14 @@ async def test_screen_long_input_keeps_layout_and_scrolls_horizontally(
 
 
 async def test_screen_narrow_width_layout_and_status(tmp_path: Path) -> None:
-    """窄终端（40 列）：布局不撑破、状态栏省略快捷键、字符画降级为 AGENT。"""
+    """窄终端（40 列）：布局不撑破、状态栏省略快捷键、新字符画（27 列）仍显示。"""
     with screen_harness(tmp_path, width=40, height=20) as h:
         tui = h.tui
         tui._init_screen_session(None)
         snap = snapshot(tui)
         assert_layout_intact(snap, width=40, height=20)
-        assert "█████" not in snap
-        assert "AGENT" in snap
+        assert "█████" in snap
+        assert "TTG AGENT" in snap
         status1, status2 = status_lines(snap)
         assert "● 就绪" in status1
         assert "权限 workspace" in status1
@@ -763,14 +869,14 @@ async def test_screen_resize_recomputes_viewport_and_rerenders_blocks(
         assert "█████" in before
         assert tui._viewport_height() == 24
         # 模拟窗口缩放（Rich Console.size 可写）：欢迎块与视口应按新尺寸重算。
-        h.tui.console.size = (50, 20)
+        h.tui.console.size = (30, 20)
         after = snapshot(tui)
-        assert_layout_intact(after, width=50, height=20)
+        assert_layout_intact(after, width=30, height=20)
         assert tui._viewport_height() == 14
         assert "█████" not in after
-        assert "AGENT" in after
-        assert all(block.cache_width == 50 for block in tui._blocks)
-        assert status_lines(after)[1] == "轮次 0 │ 本轮 token 0 │ 会话累计 token 0"
+        assert "TTG AGENT" in after
+        assert all(block.cache_width == 30 for block in tui._blocks)
+        assert status_lines(after)[1] == "轮次 0 │ 本轮 token 0 │ 会话 …"
 
 
 async def test_screen_resize_with_long_history_keeps_bottom_and_layout(
@@ -946,7 +1052,7 @@ async def test_screen_done_reasons_render_notice_blocks(
 async def test_screen_error_event_discards_partial_and_renders_error(
     tmp_path: Path,
 ) -> None:
-    """错误事件：丢弃未定稿流式块、追加红色错误块并回到就绪状态。"""
+    """错误事件：丢弃未定稿流式块、追加虚线错误块并回到就绪状态。"""
     with screen_harness(tmp_path) as h:
         tui = h.tui
         tui._init_screen_session(None)
@@ -963,6 +1069,7 @@ async def test_screen_error_event_discards_partial_and_renders_error(
         )
         snap = snapshot(tui)
         assert "错误（model_error）：模型请求失败" in snap
+        assert "┄" in snap and "┆" in snap  # 虚线框母题
         assert "半截内容" not in snap
         assert "● 就绪" in status_lines(snap)[0]
         assert "轮次 0" in status_lines(snap)[1]
@@ -1001,7 +1108,7 @@ async def test_screen_running_sigint_cancels_via_agent_cancel(
 
 
 async def test_screen_confirm_state_prompt_and_yes_allows(tmp_path: Path) -> None:
-    """确认等待：黄色提示块 + 输入框允许执行? [y/N] + 状态等待确认；单键 y 放行。"""
+    """确认等待：反转提示块 + 输入框允许执行? [y/N] + 状态等待确认；单键 y 放行。"""
     captures: list[str] = []
     with screen_harness(tmp_path) as h:
         tui = h.tui
@@ -1220,7 +1327,7 @@ async def test_screen_tools_real_registry_scrolls_up_to_title(tmp_path: Path) ->
 async def test_screen_thinking_command_shows_switches_and_rejects(
     tmp_path: Path,
 ) -> None:
-    """/thinking 无参显示、带参切换并即时更新状态栏；非法档位红色提示且不改档位。"""
+    """/thinking 无参显示、带参切换并即时更新状态栏；非法档位虚线错误提示且不改档位。"""
     with screen_harness(tmp_path, keys=[]) as h:
         tui = h.tui
         tui._init_screen_session(None)
@@ -1320,7 +1427,7 @@ async def test_screen_compact_without_session_and_single_group(tmp_path: Path) -
 async def test_screen_compact_model_error_keeps_loop(
     tmp_path: Path, complete_script: list[str], expected: str
 ) -> None:
-    """/compact 遇到 ModelError：红色错误块提示、存储不变、继续输入循环。"""
+    """/compact 遇到 ModelError：虚线错误块提示、存储不变、继续输入循环。"""
     session_id = "compact-error1"
     original = [
         {"role": "user", "content": "旧问题"},
@@ -1552,7 +1659,7 @@ async def test_screen_run_direct_answer_streams_and_exits_zero(tmp_path: Path) -
     assert "\x1b[?1049h" in out
     assert "\x1b[?1049l" in out
     assert "\x1b[?25h" in out
-    assert "AGENT 0.1.0 │ 模型 fake-model" in out
+    assert "TTG AGENT 0.1.0 │ 模型 fake-model" in out
     assert "先想一想" in out
     assert "你好，我是助手。" in out
     # 快照：初始就绪与欢迎页 → 输入框回显 → 回答与 token 状态。
@@ -1800,3 +1907,129 @@ def test_screen_full_mode_warning_visible_in_welcome_and_after_reset(
         assert "权限模式 full" in h.tui.render_screen_text()
         h.tui._reset_view()
         assert "权限模式 full" in h.tui.render_screen_text()
+
+
+# ---------------------------------------------------------------------------
+# AALTO 双色视觉：底 coat、反转、虚线与整屏纪律
+# ---------------------------------------------------------------------------
+
+
+async def test_screen_field_coat_covers_blank_segments(tmp_path: Path) -> None:
+    """全屏底 coat：空白/padding 段都带背景色（FIELD 或反转 INK），无终端默认底缝隙。"""
+    with screen_harness(tmp_path) as h:
+        tui = h.tui
+        tui._init_screen_session(None)
+        console, buffer = _truecolor_console()
+        options = console.options.update_height(30)
+        segments = list(console.render(tui._render_screen_coat(), options))
+        blank = [
+            s for s in segments if s.text and not s.text.strip() and "\n" not in s.text
+        ]
+        assert blank
+        bgs: set[ColorTriplet] = set()
+        for s in blank:
+            # 无默认底缝隙：每个空白段都带背景色
+            assert s.style is not None and s.style.bgcolor is not None
+            bgs.add(s.style.bgcolor.get_truecolor())
+        assert Color.parse(FIELD).get_truecolor() in bgs
+        console.print(tui._render_screen_coat())
+        assert "48;2;89;62;255" in buffer.getvalue()  # 整屏 ANSI 含 FIELD 底
+
+
+async def test_screen_user_block_inverted_full_width(tmp_path: Path) -> None:
+    """用户块整行反转：ink 底 field 字加粗，padding 也反转铺满整行宽。"""
+    scripts = [stream_script(texts=("回答。",), usage=make_usage(5, 5))]
+    with screen_harness(tmp_path, scripts=scripts) as h:
+        tui = h.tui
+        tui._init_screen_session(None)
+        assert await type_and_submit(tui, "你好") is None
+        user_blocks = [b for b in tui._blocks if b.kind == "user"]
+        assert user_blocks
+        lines = tui._block_lines(user_blocks[0], 100)
+        ink = Color.parse(INK).get_truecolor()
+        field = Color.parse(FIELD).get_truecolor()
+        for line in lines:
+            assert sum(cell_len(s.text) for s in line) == 100  # 铺满整行宽
+            for s in line:
+                assert s.style is not None
+                assert s.style.bgcolor is not None
+                assert s.style.bgcolor.get_truecolor() == ink
+                assert s.style.color is not None
+                assert s.style.color.get_truecolor() == field
+        console, buffer = _truecolor_console()
+        console.print(tui._render_screen_coat())
+        assert "48;2;255;205;216" in buffer.getvalue()  # 整屏 ANSI 含反转 ink 底
+
+
+async def test_screen_confirm_input_inverted_with_visible_border(
+    tmp_path: Path,
+) -> None:
+    """确认输入框：内容反转 ink 底 field 字、内边距 ink 底，边框 INK 紫底可见。"""
+    with screen_harness(tmp_path) as h:
+        tui = h.tui
+        tui._init_screen_session(None)
+        tui._confirm_prompt = True
+        console, buffer = _truecolor_console()
+        console.print(tui._render_input())
+        ansi = buffer.getvalue()
+        # 边框 INK 紫底（不被 ink 底吞没）
+        assert "38;2;255;205;216;48;2;89;62;255" in ansi
+        # 内容反转 field 字 ink 底
+        assert "38;2;89;62;255;48;2;255;205;216" in ansi
+        assert "允许执行? [y/N]" in tui.render_screen_text()
+
+
+async def test_screen_error_block_dashed_border(tmp_path: Path) -> None:
+    """错误块虚线框：┄/┆ 虚线字符 + INK_40 边框 + INK 字。"""
+    with screen_harness(tmp_path) as h:
+        tui = h.tui
+        tui._init_screen_session(None)
+        tui._handle_event(
+            make_event(
+                "error",
+                {"code": "model_error", "message": "模型请求失败"},
+                turn=1,
+                seq=1,
+            )
+        )
+        snap = snapshot(tui)
+        assert "┄" in snap and "┆" in snap
+        assert "错误（model_error）：模型请求失败" in snap
+        console, buffer = _truecolor_console()
+        console.print(tui._render_screen_coat())
+        assert "38;2;155;119;239" in buffer.getvalue()  # INK_40 边框
+
+
+async def test_screen_two_color_discipline_full_frame(tmp_path: Path) -> None:
+    """整屏双色纪律：用户块/工具块/Markdown/错误同帧，真彩只来自调色板，无 dim。"""
+    # 对话块经 tui.console 预渲染，故须带 TTG_THEME（与生产一致）让 Markdown 走 ink 系。
+    console, buffer = _truecolor_console()
+    with screen_harness(tmp_path, console=console) as h:
+        tui = h.tui
+        tui._init_screen_session(None)
+        tui._append_block(Text("› 用户问题", style=INVERTED), kind="user")
+        tui._append_block(
+            Group(
+                *build_tool_block(
+                    name="calculator",
+                    arguments={"expression": "1+1"},
+                    ok=True,
+                    status="ok",
+                    output="2",
+                    elapsed_ms=3,
+                )
+            )
+        )
+        tui._append_block(_markdown("回答**粗体**与`代码`\n\n```python\nx = 1\n```"))
+        tui._append_block(_error_panel("错误（model_error）：模型请求失败"))
+        tui._screen_state = "thinking"
+        console.print(tui._render_screen_coat())
+        ansi = buffer.getvalue()
+        assert _ansi_truecolors(ansi) <= _palette()
+        attrs = _sgr_attributes(ansi)
+        assert "2" not in attrs  # 无 dim 弱显
+        standard = {
+            str(n)
+            for n in (*range(30, 38), *range(40, 48), *range(90, 98), *range(100, 108))
+        }
+        assert not (attrs & standard)  # 无标准 16 色状态色

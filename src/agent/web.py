@@ -237,7 +237,7 @@ class WebHTTPServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     """处理静态页面与 /api/* 接口。"""
 
-    server_version = "AgentWeb/0.1"
+    server_version = "TTGWeb/0.1"
 
     @property
     def app(self) -> WebApp:
