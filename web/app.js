@@ -538,18 +538,16 @@
   }
 
   async function deleteSession(session) {
-    if (session.id === state.currentSessionId && state.isStreaming) {
-      showToast("请先停止当前任务再删除该会话");
-      return;
-    }
-    const title = session.title || "新对话";
-    if (!window.confirm(`删除会话「${title}」？消息与工具记录将一并删除，不可恢复。`)) return;
+    // 点 × 直接删除，不做确认/权限拦截；运行中的任务由后端 cancel 收尾。
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}`, {
         method: "DELETE",
       });
       if (!response.ok) throw new Error("删除失败");
-      if (session.id === state.currentSessionId) newChat();
+      if (session.id === state.currentSessionId) {
+        state.isStreaming = false;
+        newChat();
+      }
       await loadSessions();
       updateSessionIndicator();
       showToast("会话已删除");
