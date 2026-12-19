@@ -261,16 +261,54 @@ def _install_fake_client(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> None
 def test_probe_uses_models_listing_when_candidate_present(
     matrix: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """/models 列表含候选时直接选中，不发对话请求；客户端用条目的地址与密钥。"""
-    _install_fake_client(monkeypatch, listing=["other", "qwen-plus", "qwen3-max"])
+    """/models 列表含候选时把它排到最前，再用 max_tokens=1 请求验证一次。"""
+    _install_fake_client(
+        monkeypatch,
+        listing=["other", "qwen-plus", "qwen3-max"],
+        ok_models={"qwen-plus"},
+    )
     entry = _config().models[1]
     outcome = matrix._run_probe(entry, ("qwen-plus", "qwen3-max"))
     assert outcome.method == "models_list"
     assert outcome.model == "qwen-plus"
     assert outcome.listed_count == 3
-    assert outcome.requests == 1
-    assert outcome.attempts == []
+    assert outcome.requests == 2  # 1 次列表 + 1 次验证
+    assert outcome.attempts == [{"model": "qwen-plus", "ok": True, "error": None}]
+    assert outcome.prompt_tokens == 7
     assert QWEN_KEY not in json.dumps(matrix.asdict(outcome))
+
+
+def test_probe_listing_hit_rejected_falls_through_to_next_candidate(
+    matrix: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """列表里有但对话接口 404（模型已下线）时，按候选顺序继续验证下一个候选。"""
+    from openai import NotFoundError
+
+    def error_factory(model: str) -> Exception:
+        request = SimpleNamespace(headers={})
+        response = SimpleNamespace(
+            status_code=404, request=request, headers={}, history=[], next_request=None
+        )
+        return NotFoundError(
+            f"model {model} no longer available",
+            response=cast(Any, response),
+            body=None,
+        )
+
+    _install_fake_client(
+        monkeypatch,
+        listing=["MiniMax-M2", "other"],
+        ok_models={"MiniMax-M1"},
+        error_factory=error_factory,
+    )
+    entry = _config().models[1]
+    outcome = matrix._run_probe(entry, ("MiniMax-M2", "MiniMax-M1", "MiniMax-Text-01"))
+    assert outcome.method == "chat_probe"
+    assert outcome.model == "MiniMax-M1"
+    assert outcome.listed_count == 2
+    assert outcome.requests == 3
+    assert [item["ok"] for item in outcome.attempts] == [False, True]
+    assert outcome.attempts[0]["error"] == "HTTP 404（模型或接口不存在）"
 
 
 def test_probe_falls_back_to_minimal_chat_when_listing_fails(
@@ -338,7 +376,7 @@ def test_probe_uses_entry_credentials_without_logging_them(
     matrix: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """探测客户端使用条目的 base_url / api_key，max_retries=0；密钥只存在于内存。"""
-    _install_fake_client(monkeypatch, listing=["glm-4.6"])
+    _install_fake_client(monkeypatch, listing=["glm-4.6"], ok_models={"glm-4.6"})
     entry = _config().models[2]
     outcome = matrix._run_probe(entry, ("glm-4.6",))
     assert outcome.model == "glm-4.6"

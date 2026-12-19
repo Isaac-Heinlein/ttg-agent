@@ -9,10 +9,10 @@ r"""多厂商模型矩阵实验：备用厂商（通义 / Kimi / MiniMax / 智�
 设计要点：
 - 厂商与 Key 的发现复用 ``agent.config``（环境变量 → Windows 注册表回退）；结果
   只记录厂商名、模型 id 与 base_url 的主机名，绝不写入、打印密钥。
-- 模型名探测：先 ``GET {base_url}/models`` 列出模型 id，按候选列表挑第一个存在的；
-  列表接口不可用或候选都不在列表中时，对候选逐个发 ``max_tokens=1`` 的最小对话
-  请求，取第一个返回 200 的；都不行则标记该厂商不可用，并记录错误类别
-  （HTTP 状态 / 异常类型，不含响应体）。
+- 模型名探测：先 ``GET {base_url}/models`` 列出模型 id，列表命中的候选排到最前；
+  再对候选逐个发 ``max_tokens=1`` 的最小对话请求做验证（列表可能过时），取第一个
+  返回 200 的；列表接口不可用时直接进入验证；都不行则标记该厂商不可用，并记录
+  错误类别（HTTP 状态 / 异常类型，不含响应体）。
 - 任务、独立评分器、单次运行器（``_execute_run``）与本地 HTTP 页面复用
   ``run_experiments.py``；C 组配置：``max_turns=8``、``mode=workspace``、写前确认
   自动允许，每次运行使用独立的临时工作区与 SQLite 会话。
@@ -194,7 +194,12 @@ async def probe_model(
     *,
     timeout: float = PROBE_TIMEOUT_SECONDS,
 ) -> ProbeOutcome:
-    """探测某厂商可用的模型 id；任何异常都只记录类别，不向调用方抛出。"""
+    """探测某厂商可用的模型 id；任何异常都只记录类别，不向调用方抛出。
+
+    先 ``GET /models``：列表命中的候选排到最前（列表可能过时，命中只说明
+    「被列出来过」）；随后对候选逐个发 ``max_tokens=1`` 的最小对话请求做验证，
+    取第一个返回 200 的作为该厂商的模型；全部失败则标记不可用。
+    """
     from openai import AsyncOpenAI
 
     outcome = ProbeOutcome()
@@ -205,20 +210,22 @@ async def probe_model(
         max_retries=0,
     )
     try:
+        listed: list[str] | None = None
+        promoted: str | None = None
         try:
             outcome.requests += 1
-            listed = await client.models.list()
-            ids = [str(item.id) for item in listed.data if getattr(item, "id", None)]
-            outcome.listed_count = len(ids)
-            chosen = pick_from_listing(candidates, ids)
-            if chosen is not None:
-                outcome.method = "models_list"
-                outcome.model = chosen
-                return outcome
-            outcome.list_error = "候选模型均不在 /models 列表中"
+            page = await client.models.list()
+            listed = [str(item.id) for item in page.data if getattr(item, "id", None)]
+            outcome.listed_count = len(listed)
+            promoted = pick_from_listing(candidates, listed)
+            if promoted is None:
+                outcome.list_error = "候选模型均不在 /models 列表中"
         except Exception as exc:  # 列表接口不可用：记录类别后改用最小对话请求
             outcome.list_error = error_category(exc)
-        for candidate in candidates:
+        ordered = list(candidates)
+        if promoted is not None:
+            ordered = [promoted, *[item for item in candidates if item != promoted]]
+        for candidate in ordered:
             outcome.requests += 1
             try:
                 completion = await client.chat.completions.create(
@@ -238,7 +245,11 @@ async def probe_model(
                 outcome.prompt_tokens += rx._as_int(usage.prompt_tokens)
                 outcome.completion_tokens += rx._as_int(usage.completion_tokens)
             outcome.attempts.append({"model": candidate, "ok": True, "error": None})
-            outcome.method = "chat_probe"
+            outcome.method = (
+                "models_list"
+                if promoted is not None and candidate == promoted
+                else "chat_probe"
+            )
             outcome.model = candidate
             return outcome
         outcome.method = "unavailable"
