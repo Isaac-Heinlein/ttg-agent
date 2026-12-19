@@ -2,6 +2,8 @@
 
 基于大语言模型与工具调用机制的通用智能体平台。
 
+> 本项目是 2027 届计算机应用技术专业的毕业设计作品。
+
 TTG Agent 是一个面向本机的小型、可理解、可扩展的单智能体平台：**一个 Agent 主循环、七个内置工具、一套事件协议、SQLite 会话存储、终端（TUI）与单页 Web 两种界面，以及 Windows 安装包**。模型通过 OpenAI 兼容接口调用，由模型自主决定是否调用工具、调用哪个工具、连续调用几轮；工具执行结果写回对话后继续推理，直到完成或触发受控的终止条件。
 
 运行核心只依赖 `openai` 与 `rich`，其余使用 Python 标准库；`src/agent/` 约 7 千行，自动化测试 **1101 项**。
@@ -85,6 +87,8 @@ uv run python -m agent --web --port 9000 --no-open
 - `.env` 可用 `MODEL_<厂商>` / `BASE_URL_<厂商>` / `API_KEY_<厂商>`（如 `MODEL_QWEN`）覆盖某个厂商的默认值，也可以接入任意 OpenAI 兼容的代理/聚合地址。
 - CLI：`uv run python -m agent "任务" --model qwen`；Web：顶栏模型弹窗，选择后记在浏览器本地。
 - 只有主模型（`default`）发送顶层 `reasoning_effort`；备用厂商不发送该参数。
+
+![切换模型](docs/screenshots/model-switch.png)
 
 ## 使用
 
