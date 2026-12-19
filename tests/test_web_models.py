@@ -48,7 +48,7 @@ def _config(tmp_path: Path) -> Config:
             ModelEntry(
                 "kimi",
                 "Kimi",
-                "kimi-k2-0905-preview",
+                "kimi-k3.1-pro",
                 "https://api.moonshot.example.test/v1",
                 KIMI_KEY,
                 provider="kimi",
@@ -197,7 +197,7 @@ def test_resolve_model_directly(tmp_path: Path) -> None:
     config = app.config
     assert app.resolve_model(config, "  ") is config
     kimi = app.resolve_model(config, "KIMI")
-    assert kimi.model == "kimi-k2-0905-preview"
+    assert kimi.model == "kimi-k3.1-pro"
     assert kimi.api_key == KIMI_KEY
     custom = app.resolve_model(config, "my-model")
     assert custom.model == "my-model"

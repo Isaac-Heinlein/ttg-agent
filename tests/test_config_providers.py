@@ -117,8 +117,8 @@ def test_all_provider_keys_discovered_from_environ(tmp_path: Path) -> None:
     ]
     assert [entry.model for entry in config.models[1:]] == [
         "qwen-plus",
-        "kimi-k2-0905-preview",
-        "MiniMax-M2",
+        "kimi-k3.1-pro",
+        "MiniMax-M4",
         "glm-4.6",
     ]
     assert [entry.api_key for entry in config.models[1:]] == [

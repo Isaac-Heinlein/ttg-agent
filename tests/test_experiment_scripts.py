@@ -511,7 +511,7 @@ def test_run_real_skips_unavailable_and_applies_budget(
             )
             if entry.provider == "zhipu"
             else matrix.ProbeOutcome(
-                method="models_list", model="qwen-plus", requests=1
+                method="chat_probe", model="qwen-probed", requests=2
             )
         ),
     )
@@ -557,9 +557,18 @@ def test_run_real_skips_unavailable_and_applies_budget(
     code = matrix._run_real(plans, _config(), budget=0.015, out_path=out_path)
     assert code == 0
     assert len(executed) == 2  # 第一次 0.01 后累计 ≥ 0.015，其余按预算跳过
-    assert executed[0]["config"].model == "qwen-plus"
+    # 运行配置绑定厂商条目（地址、密钥、不发 reasoning_effort），模型名用探测结果
+    assert executed[0]["config"].model == "qwen-probed"
     assert executed[0]["config"].api_key == QWEN_KEY
-    assert executed[0]["cost_fn"](1000, 1000, datetime.now()) == pytest.approx(0.0028)
+    assert (
+        executed[0]["config"].base_url
+        == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    )
+    assert executed[0]["config"].supports_reasoning_effort is False
+    at = datetime(2026, 12, 19, 10, 0)
+    assert executed[0]["cost_fn"](1000, 1000, at) == pytest.approx(
+        matrix.rx.estimate_cost_cny(1000, 1000, at=at)
+    )
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert len(payload["results"]) == 10
     reasons = {
@@ -570,10 +579,11 @@ def test_run_real_skips_unavailable_and_applies_budget(
     assert reasons[("zhipu", "T24")] == "provider_unavailable"
     assert payload["meta"]["budget_reached"] is True
     assert payload["meta"]["providers"][1]["probe"]["method"] == "unavailable"
-    assert payload["meta"]["providers"][0]["pricing"]["input_per_million"] == 0.8
+    assert payload["meta"]["providers"][0]["pricing"]["input_per_million"] is None
+    assert payload["meta"]["providers"][0]["model"] == "qwen-probed"
     overall = payload["meta"]["summary"]["overall"]
     assert overall["runs_executed"] == 2 and overall["passed"] == 2
-    assert overall["requests"] == 2 * 2 + 2  # 运行轮次 + 两次探测
+    assert overall["requests"] == 2 * 2 + 3  # 运行轮次 4 + 探测（2 + 1）
     dumped = out_path.read_text(encoding="utf-8")
     assert QWEN_KEY not in dumped and ZHIPU_KEY not in dumped
     assert "compatible-mode" not in dumped

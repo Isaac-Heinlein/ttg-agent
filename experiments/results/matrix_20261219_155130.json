@@ -1,0 +1,232 @@
+{
+  "meta": {
+    "experiment": "model_matrix",
+    "group": "C",
+    "max_turns": 8,
+    "mode": "workspace",
+    "confirm": "auto_allow",
+    "task_ids": [
+      "T01",
+      "T08",
+      "T14",
+      "T17",
+      "T24"
+    ],
+    "budget_cny": 0.3,
+    "budget_reached": false,
+    "interrupted": false,
+    "providers": [
+      {
+        "name": "minimax",
+        "display_name": "MiniMax",
+        "env_var": "MINIMAX_API_KEY",
+        "key_found": true,
+        "base_url_host": "api.minimaxi.com",
+        "candidates": [
+          "MiniMax-M4",
+          "MiniMax-M3",
+          "MiniMax-M3.1-Flash",
+          "MiniMax-M2.7"
+        ],
+        "override": null,
+        "probe": {
+          "method": "unavailable",
+          "model": null,
+          "listed_count": 12,
+          "list_error": null,
+          "attempts": [
+            {
+              "model": "MiniMax-M4",
+              "ok": false,
+              "error": "HTTP 402"
+            },
+            {
+              "model": "MiniMax-M3",
+              "ok": false,
+              "error": "HTTP 402"
+            },
+            {
+              "model": "MiniMax-M3.1-Flash",
+              "ok": false,
+              "error": "HTTP 402"
+            },
+            {
+              "model": "MiniMax-M2.7",
+              "ok": false,
+              "error": "HTTP 404（模型或接口不存在）"
+            }
+          ],
+          "requests": 5,
+          "prompt_tokens": 0,
+          "completion_tokens": 0
+        },
+        "pricing": null
+      }
+    ],
+    "summary": {
+      "by_provider": {
+        "minimax": {
+          "planned": 5,
+          "executed": 0,
+          "skipped": 5,
+          "passed": 0,
+          "model_requests": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "total_tokens": 0,
+          "avg_total_tokens": 0.0,
+          "avg_elapsed_ms": 0.0,
+          "total_estimated_cost_cny": 0
+        }
+      },
+      "overall": {
+        "runs_planned": 5,
+        "runs_executed": 0,
+        "runs_skipped": 5,
+        "passed": 0,
+        "model_requests": 0,
+        "probe_requests": 5,
+        "requests": 5,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "avg_total_tokens": 0.0,
+        "avg_elapsed_ms": 0.0,
+        "total_estimated_cost_cny": 0.0
+      }
+    },
+    "pricing_note": "费用按各厂商公开价估算（元/百万 tokens，见 providers[].pricing）；查不到公开价的模型按 DeepSeek Flash 同口径估算并标注。",
+    "started_at": "2026-12-19T15:51:30+08:00",
+    "finished_at": "2026-12-19T15:51:31+08:00",
+    "elapsed_ms": 1348,
+    "python": "3.13.18",
+    "platform": "Windows-11-10.0.26300-SP0"
+  },
+  "results": [
+    {
+      "provider": "minimax",
+      "display_name": "MiniMax",
+      "model": "MiniMax-M4",
+      "base_url_host": "api.minimaxi.com",
+      "task_id": "T01",
+      "category": "calculator",
+      "max_turns": 8,
+      "success": false,
+      "grade_detail": "厂商不可用：候选模型均不可用",
+      "tool_calls": 0,
+      "tool_names": [],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "elapsed_ms": 0,
+      "done_reason": "skipped",
+      "turns": 0,
+      "estimated_cost_cny": 0.0,
+      "cost_basis": null,
+      "final_answer": "",
+      "error": "",
+      "skipped": true,
+      "skip_reason": "provider_unavailable"
+    },
+    {
+      "provider": "minimax",
+      "display_name": "MiniMax",
+      "model": "MiniMax-M4",
+      "base_url_host": "api.minimaxi.com",
+      "task_id": "T08",
+      "category": "file_read",
+      "max_turns": 8,
+      "success": false,
+      "grade_detail": "厂商不可用：候选模型均不可用",
+      "tool_calls": 0,
+      "tool_names": [],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "elapsed_ms": 0,
+      "done_reason": "skipped",
+      "turns": 0,
+      "estimated_cost_cny": 0.0,
+      "cost_basis": null,
+      "final_answer": "",
+      "error": "",
+      "skipped": true,
+      "skip_reason": "provider_unavailable"
+    },
+    {
+      "provider": "minimax",
+      "display_name": "MiniMax",
+      "model": "MiniMax-M4",
+      "base_url_host": "api.minimaxi.com",
+      "task_id": "T14",
+      "category": "fetch_url",
+      "max_turns": 8,
+      "success": false,
+      "grade_detail": "厂商不可用：候选模型均不可用",
+      "tool_calls": 0,
+      "tool_names": [],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "elapsed_ms": 0,
+      "done_reason": "skipped",
+      "turns": 0,
+      "estimated_cost_cny": 0.0,
+      "cost_basis": null,
+      "final_answer": "",
+      "error": "",
+      "skipped": true,
+      "skip_reason": "provider_unavailable"
+    },
+    {
+      "provider": "minimax",
+      "display_name": "MiniMax",
+      "model": "MiniMax-M4",
+      "base_url_host": "api.minimaxi.com",
+      "task_id": "T17",
+      "category": "sql_query",
+      "max_turns": 8,
+      "success": false,
+      "grade_detail": "厂商不可用：候选模型均不可用",
+      "tool_calls": 0,
+      "tool_names": [],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "elapsed_ms": 0,
+      "done_reason": "skipped",
+      "turns": 0,
+      "estimated_cost_cny": 0.0,
+      "cost_basis": null,
+      "final_answer": "",
+      "error": "",
+      "skipped": true,
+      "skip_reason": "provider_unavailable"
+    },
+    {
+      "provider": "minimax",
+      "display_name": "MiniMax",
+      "model": "MiniMax-M4",
+      "base_url_host": "api.minimaxi.com",
+      "task_id": "T24",
+      "category": "multi",
+      "max_turns": 8,
+      "success": false,
+      "grade_detail": "厂商不可用：候选模型均不可用",
+      "tool_calls": 0,
+      "tool_names": [],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "elapsed_ms": 0,
+      "done_reason": "skipped",
+      "turns": 0,
+      "estimated_cost_cny": 0.0,
+      "cost_basis": null,
+      "final_answer": "",
+      "error": "",
+      "skipped": true,
+      "skip_reason": "provider_unavailable"
+    }
+  ]
+}

@@ -95,8 +95,8 @@ uv run python experiments/latency_probe.py --budget-cny 0.5
   | 名称 | 显示名 | Key 的环境变量 | base_url | 候选模型（按优先级） |
   | --- | --- | --- | --- | --- |
   | `qwen` | 通义千问 | `DASHSCOPE_API_KEY` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus`、`qwen3-max` |
-  | `kimi` | Kimi | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | `kimi-k2-0905-preview`、`kimi-latest` |
-  | `minimax` | MiniMax | `MINIMAX_API_KEY` | `https://api.minimaxi.com/v1` | `MiniMax-M2`、`MiniMax-M1`、`MiniMax-Text-01` |
+  | `kimi` | Kimi | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | `kimi-k3.1-pro`、`kimi-k3`、`kimi-k2.6`、`kimi-k2.7-code` |
+  | `minimax` | MiniMax | `MINIMAX_API_KEY` | `https://api.minimaxi.com/v1` | `MiniMax-M4`、`MiniMax-M3`、`MiniMax-M3.1-Flash`、`MiniMax-M2.7` |
   | `zhipu` | 智谱 GLM | `ZHIPUAI_API_KEY` | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.6`、`glm-4.5`、`glm-4.5-flash` |
 
 - **Key 的读取顺序**：`os.environ` → Windows 注册表（先 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`，再 `HKCU\Environment`；非 Windows 跳过注册表）。只判断非空，值不进日志、数据库、接口与结果文件。

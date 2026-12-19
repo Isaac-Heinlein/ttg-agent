@@ -33,7 +33,7 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -664,7 +664,8 @@ def _run_real(
         print(f"本地 HTTP 固定页面：{base_url}", flush=True)
         for plan, model_id, _record in available:
             cost_fn, _pricing = make_cost_fn(model_id)
-            run_config = config.select_model(plan.name)
+            # 运行配置绑定到该厂商条目（地址、密钥、思考参数能力），模型名用探测结果
+            run_config = replace(config.select_model(plan.name), model=model_id)
             for task_id in TASK_IDS:
                 task = rx.get_task(task_id)
                 if budget_reached or total_cost >= budget:

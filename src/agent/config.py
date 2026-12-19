@@ -61,14 +61,19 @@ PROVIDERS: tuple[Provider, ...] = (
         display_name="Kimi",
         env_var="MOONSHOT_API_KEY",
         base_url="https://api.moonshot.cn/v1",
-        candidate_models=("kimi-k2-0905-preview", "kimi-latest"),
+        candidate_models=("kimi-k3.1-pro", "kimi-k3", "kimi-k2.6", "kimi-k2.7-code"),
     ),
     Provider(
         name="minimax",
         display_name="MiniMax",
         env_var="MINIMAX_API_KEY",
         base_url="https://api.minimaxi.com/v1",
-        candidate_models=("MiniMax-M2", "MiniMax-M1", "MiniMax-Text-01"),
+        candidate_models=(
+            "MiniMax-M4",
+            "MiniMax-M3",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M2.7",
+        ),
     ),
     Provider(
         name="zhipu",
