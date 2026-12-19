@@ -1,6 +1,6 @@
 ; ============================================================
 ; TTG Agent 安装脚本（Inno Setup 6 语法）
-; 编译：& "C:\Users\15659\Tools\Inno\ISCC.exe" packaging\installer.iss
+; 编译：ISCC.exe packaging\installer.iss（Inno Setup 6）
 ; 按用户安装（免管理员）；卸载时干净移除用户 PATH 并广播 WM_SETTINGCHANGE。
 ; 注意：ChineseSimplified.isl 为非官方中文翻译，需预先放入 ISCC 安装目录的 Languages\。
 ; 卸载默认保留用户数据：%LOCALAPPDATA%\TTG Agent 不在安装目录内，天然保留，不写 [UninstallDelete]。
