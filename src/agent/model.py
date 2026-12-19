@@ -254,8 +254,11 @@ class ModelAdapter:
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "reasoning_effort": self._thinking,
         }
+        # 只有声明支持思考档位的模型（DeepSeek 主模型）才发送顶层
+        # reasoning_effort；备用厂商的兼容接口会拒绝该参数，故不发送。
+        if self._config.supports_reasoning_effort:
+            kwargs["reasoning_effort"] = self._thinking
         if tool_schemas:
             kwargs["tools"] = tool_schemas
 

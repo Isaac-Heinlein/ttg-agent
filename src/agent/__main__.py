@@ -4,6 +4,7 @@
     uv run python -m agent "任务" [--thinking low|high|max] [--mode ...] [--yes]
     uv run python -m agent --session <id> "任务"
     uv run python -m agent [--session <id>]
+    uv run python -m agent "任务" --model qwen
     uv run python -m agent --list
     uv run python -m agent --show <id>
 """
@@ -63,6 +64,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=MODE_VALUES,
         default=None,
         help="覆盖 .env 中的 MODE 权限模式",
+    )
+    parser.add_argument(
+        "--model",
+        metavar="NAME",
+        default=None,
+        help=(
+            "选择模型条目名称（默认 default 即 .env 的 MODEL；备用厂商如 "
+            "qwen/kimi/minimax/zhipu，需配置对应环境变量 Key），"
+            "未知名称时报错并列出可用名称"
+        ),
     )
     parser.add_argument(
         "--yes",
@@ -497,12 +508,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.session is not None
             or args.thinking is not None
             or args.mode is not None
+            or args.model is not None
             or args.yes
             or args.web
         ):
             parser.error(
                 "--list / --show 不能与任务文本、--session、"
-                "--thinking、--mode、--yes、--web 同用"
+                "--thinking、--mode、--model、--yes、--web 同用"
             )
         if args.list_sessions:
             return _handle_list()
@@ -511,6 +523,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         config = load_config(thinking=args.thinking, mode=args.mode)
+        if args.model is not None:
+            config = config.select_model(args.model)
     except ConfigError as exc:
         _print_error("config_error", str(exc))
         return 1

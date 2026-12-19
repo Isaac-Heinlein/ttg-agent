@@ -55,11 +55,12 @@
 
   const state = {
     config: null,
+    modelEntries: [],
     sessions: [],
     currentSessionId: null,
     isStreaming: false,
     selectedThinking: "high",
-    selectedModel: "deepseek-flash",
+    selectedModel: "default",
     turns: new Map(),
     toolCards: new Map(),
     pendingConfirm: null,
@@ -331,35 +332,50 @@
     }, duration);
   }
 
-  function updateModelLabels() {
-    const name = state.selectedModel || "未配置模型";
-    els.modelName.textContent = name;
-    els.topbarModel.textContent = name;
-    els.welcomeModel.textContent = name;
-    els.currentModelLabel.textContent = name;
+  // 条目名称 → 「显示名 · 模型名」；自定义模型名原样显示
+  function modelLabel(name) {
+    if (!name) return "未配置模型";
+    const key = String(name).toLowerCase();
+    const entry = state.modelEntries.find((item) => String(item.name).toLowerCase() === key);
+    return entry ? `${entry.display_name} · ${entry.model}` : String(name);
   }
 
-  function openModelModal() {
+  function updateModelLabels() {
+    const name = modelLabel(state.selectedModel);
+    els.modelName.textContent = name;
+    els.topbarModel.textContent = name;
+    els.modelName.title = state.selectedModel || "";
+    els.topbarModel.title = state.selectedModel || "";
+  }
+
+  async function openModelModal() {
     if (state.isStreaming) {
       showToast("请先等待当前任务结束或点击停止");
       return;
     }
-    const models = (state.config && state.config.models) || [];
-    const choices = [...new Set([state.selectedModel, ...models].filter(Boolean))];
-    els.currentModelLabel.textContent = state.selectedModel;
+    await loadModelEntries();
+    const entries = state.modelEntries.slice();
+    const known = new Set(entries.map((item) => item.name));
+    // 当前选择不在条目里（自定义模型名）时也列出来，保证可重新选中
+    if (state.selectedModel && !known.has(state.selectedModel)) {
+      entries.push({ name: state.selectedModel, display_name: "自定义", model: state.selectedModel, provider: "custom" });
+    }
+    els.currentModelLabel.textContent = modelLabel(state.selectedModel);
     els.modelOptions.innerHTML = "";
-    for (const name of choices) {
+    for (const entry of entries) {
+      const name = entry.name;
       const option = document.createElement("button");
       option.type = "button";
       option.className = "model-option";
-      option.textContent = name;
-      option.title = name;
+      option.dataset.name = name;
+      option.textContent = `${entry.display_name} · ${entry.model}`;
+      option.title = `${entry.display_name}（${entry.provider}）：${entry.model}`;
       if (name === state.selectedModel) option.classList.add("active");
       option.addEventListener("click", () => {
         els.modelInput.value = name;
         els.modelOptions
           .querySelectorAll(".model-option")
-          .forEach((item) => item.classList.toggle("active", item.textContent === name));
+          .forEach((item) => item.classList.toggle("active", item.dataset.name === name));
       });
       els.modelOptions.appendChild(option);
     }
@@ -383,19 +399,33 @@
     window.localStorage.setItem("agent-model", name);
     updateModelLabels();
     closeModelModal();
-    showToast(`已切换到 ${name}`);
+    showToast(`已切换到 ${modelLabel(name)}`);
   }
 
   // ============ 首跑配置浮层 ============
   const THINKING_LEVELS = ["low", "high", "max"];
   const PERMISSION_MODES = ["read-only", "workspace", "full"];
 
+  // 读取 /api/models：可选模型条目（主模型固定第一项，备用厂商按 Key 自动发现）
+  async function loadModelEntries() {
+    try {
+      const response = await fetch("/api/models");
+      if (!response.ok) throw new Error("模型列表读取失败");
+      const data = await response.json();
+      state.modelEntries = Array.isArray(data) ? data : [];
+    } catch {
+      // 列表读取失败时保留上次结果；自定义模型名仍可使用
+    }
+    updateModelLabels();
+    return state.modelEntries;
+  }
+
   // 把 config 同步到顶栏/侧栏/欢迎页各处标签（loadConfig 与 setup 成功共用）
   function applyConfig(config) {
     state.config = config;
     state.selectedThinking = config.thinking || "high";
     const storedModel = window.localStorage.getItem("agent-model");
-    state.selectedModel = storedModel || config.model || "deepseek-flash";
+    state.selectedModel = storedModel || "default";
     updateModelLabels();
     els.modeLabel.textContent = config.mode || "workspace";
     els.thinkingLabel.textContent = state.selectedThinking;
@@ -494,8 +524,8 @@
         throw new Error(detail);
       }
       if (data.config) {
-        // 同步本地记住的模型名，避免下次刷新回退到旧选择
-        if (data.config.model) window.localStorage.setItem("agent-model", data.config.model);
+        // 保存后默认回到主模型条目（其模型名已按新配置重建），避免下次刷新回退到旧选择
+        window.localStorage.setItem("agent-model", "default");
         applyConfig(data.config);
       }
       closeSetupModal();
@@ -590,6 +620,7 @@
       if (!response.ok) throw new Error("配置读取失败");
       const config = await response.json();
       applyConfig(config);
+      await loadModelEntries();
       if (config.configured === false) {
         // 首跑：模型名/地址/Key 未齐备，弹出阻塞式配置浮层（内含 env_path 展示）
         openSetupModal(true);

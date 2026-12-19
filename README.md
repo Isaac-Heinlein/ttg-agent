@@ -13,7 +13,8 @@ TTG Agent —— 基于大语言模型与工具调用机制的通用智能体平
 - **单页 Web 界面已完成（2026-12-15）**：`src/agent/web.py` 用标准库 `ThreadingHTTPServer` 提供静态页、会话接口、`/api/chat` SSE 与写前确认；`web/` 下为不引框架的 HTML/CSS/JS，含会话列表、流式思考、工具卡片、确认弹窗与斜杠命令。**2026-12-16 视觉定稿 AALTO 主题**：电紫 `#593EFF` × 粉 `#FFCDD8` 双色、Anton/Space Mono/Inter 三声部、反转归属、直角纪律（规格见 workspace `毕业设计/AI交接资料/Web-AALTO-设计规格.md`）。`uv run python -m agent --web` 启动，默认 `127.0.0.1:8765`；不暴露 API Key，`--yes` 可跳过确认。
 - **智能体更名 TTG Agent + TUI AALTO 主题定稿（2026-12-16）**：用户可见品牌统一 TTG Agent（Web 词标/T logo/T 水印/kicker/favicon、TUI 字符画/标题/版本行、CLI 描述、系统提示身份、`fetch_url` UA、`server_version`）；内部标识（模块 `agent`、发行名 `agent-platform`、localStorage 键、实验 fixture）按约定保留。TUI 按 AALTO DNA「翻译而非硬套」：全屏铺电紫底、反转=归属（标题/用户/确认/工具盖章/表头）、直角框、错误虚线框、代码单色 ink 落深紫、状态去绿红黄；行模式不硬铺底。交互逻辑逐字保留、测试只增不减（规格见 workspace `毕业设计/AI交接资料/TUI-AALTO-设计规格.md`，独立评审 PASS）。
 - **两个交互修复（2026-12-16，commit `6c3acec`）**：Web 新增删除会话（`DELETE /api/sessions/<id>` + 会话项 × 按钮，一键直删无确认）；TUI 全屏支持鼠标滚轮/触摸板翻页（Windows `ReadConsoleInputW`、清 QuickEdit，保留 PgUp/PgDn 与 Ctrl+C 语义）；独立评审 major/minor 已整改。
-- 测试 **1034 项通过**（含打包阶段新增 paths/setup 10 项）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）。
+- **多厂商模型配置与切换已完成（2026-12-19）**：`agent.config.PROVIDERS` 注册表（通义千问 / Kimi / MiniMax / 智谱 GLM），Key 按环境变量 → Windows 注册表（HKLM → HKCU）自动发现，`.env` 可用 `MODEL_<厂商>`/`BASE_URL_<厂商>`/`API_KEY_<厂商>` 覆盖；`Config.models` 以主模型 `default` 为第一项。CLI `--model <名称>`、Web `GET /api/models` + 顶栏模型弹窗（localStorage 记住选择，`/api/chat` 携带 `model`）。模型适配层只对声明支持的模型发送顶层 `reasoning_effort`（备用厂商不发送），`reasoning_content` 仍按可空处理。新增 `experiments/model_matrix.py`（备用厂商 5 任务矩阵，自动探测模型名）与 `experiments/latency_probe.py`（主模型首字延迟 10 提示 × 3 次）。
+- 测试 **1100 项通过**（含多厂商配置/CLI/Web/适配层/实验脚本 66 项）；`ruff check`、`ruff format --check`、`mypy`、`pytest`、`pre-commit` 门禁全过。真实 API 累计 20 次运行/39 请求（P1 冒烟、P2b TUI calculator、P3 多工具任务、P4 预实验 15 次/28 请求），估算累计费用约 ¥0.06–0.07（上界 ≤ ¥0.08）；多厂商矩阵与首字延迟的实测记录见「多厂商配置与切换」一节与 `experiments/results/`。
 - 下一步：补齐附录核心代码、Word 排版；真实 API 测试（F01–F20/性能/90 次全量）未经用户同意不运行。
 - P1 验收记录：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-验收记录.md`
 - P1 独立评审报告：`C:\Users\15659\Documents\deepseek-harness\default-workspace\毕业设计\P1-评审报告.md`（PASS WITH ISSUES：0 blocker / 0 major / 3 minor，已处理）
@@ -41,6 +42,7 @@ TTG Agent —— 基于大语言模型与工具调用机制的通用智能体平
 - 配置写在项目根 `.env`，该文件已加入 `.gitignore`，禁止提交、打印或写入日志。
 - 主要字段：`MODEL`、`BASE_URL`、`API_KEY`、`THINKING`、`MODE`；可选 `WORKSPACE`、`SHELL_TIMEOUT`、`MAX_TURNS`（默认 8，0 表示不给工具）。
 - 模型：DeepSeek `deepseek-flash`；思考档位 `low` / `high` / `max`，默认 `high`；保留思考模式并回传 `reasoning_content`。
+- 备用厂商（通义千问 / Kimi / MiniMax / 智谱 GLM）的 Key 来自环境变量 `DASHSCOPE_API_KEY` / `MOONSHOT_API_KEY` / `MINIMAX_API_KEY` / `ZHIPUAI_API_KEY`；当前进程没有继承时回退读取 Windows 注册表（HKLM → HKCU）。只判断是否非空，绝不打印值；没有 Key 的厂商不出现、不报错。详见下方「多厂商配置与切换」。
 - **API Key 约定**：当前 `.env` 中的 Key 保留供本次全部开发使用，等所有开发/实验结束后再由用户删除并吊销；开发期间不打印、不提交、不写入文档/日志/数据库。
 - 开发与实验费用硬上限：¥20。真实调用累计 20 次运行/39 请求（含 P4 预实验 15 次/28 请求），估算约 ¥0.06–0.07（上界 ≤ ¥0.08）；预实验单次估算 ¥0.0355；未跑 90 次全量。实验运行器默认预实验预算 0.5 元，可显式 `--budget-cny` 限制；不要无故运行全量。
 - 权限边界：`full` 取消工作区路径与 Shell 白名单限制，启动时会向 stderr 打印警告；`workspace` 模式的 Shell 不是完整沙箱（白名单只查首 token，不解析参数路径，可能经参数读到项目根 `.env`），不要在 `--yes` 下运行不可信任务；需要严格隔离请用 `read-only`。
@@ -57,6 +59,7 @@ uv sync
 uv run python -m agent "用 calculator 计算 123*456，然后告诉我结果"
 uv run python -m agent "用 calculator 计算 123*456，然后告诉我结果" --thinking low
 uv run python -m agent "读取 workspace 下的 notes.txt 并总结" --mode workspace --yes
+uv run python -m agent "用 calculator 计算 123*456" --model qwen    # 切换到备用厂商（名称见下）
 uv run python -m agent "继续分析上一步的结果" --session <会话编号>
 uv run python -m agent                      # 进入交互式 TUI
 uv run python -m agent --web                # 启动单页 Web 界面（默认 127.0.0.1:8765）
@@ -75,9 +78,37 @@ uv run pre-commit run --all-files
 uv run python experiments/run_experiments.py --list
 uv run python experiments/run_experiments.py --dry-run
 uv run python experiments/run_experiments.py --pre --budget-cny 0.5
+
+# 多厂商矩阵（备用厂商各跑 5 个预实验任务）与主模型首字延迟（10 提示 × 3 次）
+uv run python experiments/model_matrix.py --dry-run
+uv run python experiments/model_matrix.py --budget-cny 1
+uv run python experiments/latency_probe.py --dry-run
+uv run python experiments/latency_probe.py --budget-cny 0.5
 ```
 
 说明：无任务文本或 `--session <id>` 无任务文本时进入交互式 TUI；TUI 支持 `/tools`、`/thinking [low|high|max]`、`/compact`、`/clear`、`/exit`（`/quit`）。`--session <id> "任务"` 仍为单次续跑；`--list`/`--show` 不需要 API Key，也不创建数据库。非 UTF-8 重定向输出时请设 `PYTHONUTF8=1`（`⏺`/`✗`/`›` 等符号）。真实 API 调用请继续遵守 ¥20 预算，不在单元测试中使用。
+
+## 多厂商配置与切换
+
+- **厂商注册表**：`src/agent/config.py` 的 `PROVIDERS` 固定四个备用厂商，均为 OpenAI 兼容接口：
+
+  | 名称 | 显示名 | Key 的环境变量 | base_url | 候选模型（按优先级） |
+  | --- | --- | --- | --- | --- |
+  | `qwen` | 通义千问 | `DASHSCOPE_API_KEY` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus`、`qwen3-max` |
+  | `kimi` | Kimi | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | `kimi-k2-0905-preview`、`kimi-latest` |
+  | `minimax` | MiniMax | `MINIMAX_API_KEY` | `https://api.minimaxi.com/v1` | `MiniMax-M2`、`MiniMax-M1`、`MiniMax-Text-01` |
+  | `zhipu` | 智谱 GLM | `ZHIPUAI_API_KEY` | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.6`、`glm-4.5`、`glm-4.5-flash` |
+
+- **Key 的读取顺序**：`os.environ` → Windows 注册表（先 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`，再 `HKCU\Environment`；非 Windows 跳过注册表）。只判断非空，值不进日志、数据库、接口与结果文件。
+- **`.env` 覆盖**：可按厂商写 `MODEL_QWEN` / `BASE_URL_QWEN` / `API_KEY_QWEN`（其它厂商同理，后缀为厂商名大写），用于固定模型 id、改地址或把 Key 放进 `.env`；主模型仍由 `MODEL` / `BASE_URL` / `API_KEY` 决定，并始终是第一项 `default`。
+- **模型条目**：`load_config()` 产出 `Config.models`（`name/display_name/model/base_url/api_key/provider/supports_reasoning_effort`），主模型固定第一项且为默认；没有 Key 的厂商不出现。
+- **切换方式**：
+  - CLI：`uv run python -m agent "任务" --model qwen`（名称不区分大小写；未知名称报 `config_error` 并列出可用名称）。
+  - Web：`GET /api/models` 返回 `[{name, display_name, model, provider}]`；顶栏「模型」弹窗列出这些条目，选择后记入 localStorage 并在后续 `/api/chat` 的 `model` 字段携带；缺省用默认条目。弹窗里的自定义名称只替换模型名，地址与密钥仍取自 `.env`。
+- **思考档位的发送范围**：只有主模型条目（`supports_reasoning_effort=True`，DeepSeek）在请求里发送顶层 `reasoning_effort`；通义千问 / Kimi / MiniMax / 智谱 GLM 四个备用厂商都不发送该参数（其兼容接口会拒绝），各厂商返回的 `reasoning_content` 仍按可空字段解析并回传。`/thinking` 命令对备用厂商只更新本地档位显示。
+- **实验脚本**：
+  - `experiments/model_matrix.py`：对每个有 Key 的备用厂商先用 `GET {base_url}/models` 按候选列表探测模型 id（列表不可用则逐个发 `max_tokens=1` 的最小对话请求），再跑 T01/T08/T14/T17/T24（C 组：`max_turns=8`、`mode=workspace`、写前确认自动允许），评分器与运行器复用 `run_experiments.py`；结果写 `experiments/results/matrix_<时间戳>.json`（只含 base_url 主机名，不含密钥），费用按各厂商公开价估算，查不到的按 DeepSeek 同口径并标注。`--dry-run` 不调用 API，`--budget-cny` 默认 1 元硬闸，`--model qwen=<模型id>` 可覆盖单厂商模型。
+  - `experiments/latency_probe.py`：主模型 10 个短提示（5 个需要工具、5 个纯文本）各跑 3 次，记录从第一轮 `thinking phase=start` 事件到首条带内容的 `thinking`/`message` 增量的毫秒数与端到端耗时，输出中位数 / 平均 / P90；结果写 `experiments/results/latency_<时间戳>.json`，`--budget-cny` 默认 0.5 元。
 
 ## 打包与分发（Windows 安装程序，2026-12-16）
 

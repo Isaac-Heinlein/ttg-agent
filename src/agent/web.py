@@ -26,7 +26,15 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from agent import paths
-from agent.config import MODE_VALUES, THINKING_LEVELS, Config, parse_dotenv
+from agent.config import (
+    DEFAULT_MODEL_DISPLAY_NAME,
+    DEFAULT_MODEL_NAME,
+    MODE_VALUES,
+    THINKING_LEVELS,
+    Config,
+    ModelEntry,
+    parse_dotenv,
+)
 from agent.executor import Executor
 from agent.loop import Agent, ModelProtocol, new_session_id
 from agent.model import ModelAdapter, ModelError
@@ -251,6 +259,43 @@ class WebApp:
             ],
         }
 
+    def models_payload(self) -> list[dict[str, Any]]:
+        """返回可选模型清单（名称、显示名、模型名、厂商），不含地址与密钥。
+
+        主模型固定为第一项；配置里没有任何条目时按当前配置合成主模型条目。
+        """
+        entries = self.config.models or (
+            ModelEntry(
+                name=DEFAULT_MODEL_NAME,
+                display_name=DEFAULT_MODEL_DISPLAY_NAME,
+                model=self.config.model,
+                base_url=self.config.base_url,
+                api_key=self.config.api_key,
+            ),
+        )
+        return [
+            {
+                "name": entry.name,
+                "display_name": entry.display_name,
+                "model": entry.model,
+                "provider": entry.provider,
+            }
+            for entry in entries
+        ]
+
+    def resolve_model(self, config: Config, name: str) -> Config:
+        """解析请求里的 model 字段并返回生效配置。
+
+        名称命中可选模型条目时切换整条条目（模型名、地址、密钥与思考参数
+        能力）；否则按自定义模型名覆盖主模型，地址与密钥沿用默认配置。
+        """
+        key = name.strip()
+        if not key:
+            return config
+        if config.find_model(key) is not None:
+            return config.select_model(key)
+        return replace(config, model=key)
+
     def update_setup(self, body: dict[str, Any]) -> dict[str, Any]:
         """把首跑/重设配置写入 .env 并更新内存配置；非法取值抛 ValueError。
 
@@ -296,7 +341,7 @@ class WebApp:
             api_key=api_key or self.config.api_key,
             thinking=thinking,
             mode=mode,
-        )
+        ).rebind_primary()
         return self.config_payload()
 
 
@@ -332,6 +377,9 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/config":
             self._send_json(self.app.config_payload())
+            return
+        if path == "/api/models":
+            self._send_json(self.app.models_payload())
             return
         if path == "/api/sessions":
             self._send_json({"sessions": self.app.list_sessions()})
@@ -429,7 +477,7 @@ class _Handler(BaseHTTPRequestHandler):
             config = replace(config, thinking=thinking)
         model = body.get("model")
         if isinstance(model, str) and model.strip():
-            config = replace(config, model=model.strip())
+            config = self.app.resolve_model(config, model)
         self._start_sse()
         if not self._emit(
             {
@@ -494,7 +542,7 @@ class _Handler(BaseHTTPRequestHandler):
             config = self.app.config
             model = body.get("model")
             if isinstance(model, str) and model.strip():
-                config = replace(config, model=model.strip())
+                config = self.app.resolve_model(config, model)
             with SQLiteStore(self.app.db_path) as store:
                 agent = self.app.build_agent(config, session_id, self._emit, store)
                 summary, replaced = asyncio.run(agent.compact(session_id))
@@ -575,7 +623,10 @@ class _Handler(BaseHTTPRequestHandler):
         return data
 
     def _send_json(
-        self, data: dict[str, Any], *, status: HTTPStatus = HTTPStatus.OK
+        self,
+        data: dict[str, Any] | list[dict[str, Any]],
+        *,
+        status: HTTPStatus = HTTPStatus.OK,
     ) -> None:
         """发送 UTF-8 JSON 响应。"""
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")

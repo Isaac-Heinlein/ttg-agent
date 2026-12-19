@@ -31,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -299,6 +299,7 @@ async def _execute_run(
     base_url: str,
     workspace: Path,
     db_path: Path,
+    cost_fn: Callable[[int, int, datetime], float] | None = None,
 ) -> dict[str, Any]:
     """执行一次任务并返回结果字典；单次失败或异常只记录，不向调用方抛出。
 
@@ -306,6 +307,8 @@ async def _execute_run(
     ``session_id`` 自动新建会话。usage 取每轮 ``thinking end`` 累加值，若收到
     ``done`` 事件则用 ``done.usage``（两者一致时即同一份）；最终回答取最后一条
     有正文的 assistant 文本，评分调用独立评分器 ``grade``。
+    ``cost_fn`` 可替换费用估算函数（默认按 DeepSeek Flash 估价），供多厂商
+    实验传入各厂商单价。
     """
     from agent.executor import Executor
     from agent.loop import Agent
@@ -433,7 +436,8 @@ async def _execute_run(
         grade_detail = f"评分异常：{type(exc).__name__}: {exc}"
     grade_detail = _redact(grade_detail, config.api_key)
     error_text = _redact(error_text, config.api_key)[:ERROR_MESSAGE_LIMIT]
-    cost = round(estimate_cost_cny(prompt_tokens, completion_tokens, at=started_at), 6)
+    estimate = cost_fn if cost_fn is not None else estimate_cost_cny
+    cost = round(estimate(prompt_tokens, completion_tokens, started_at), 6)
     return {
         "task_id": task.id,
         "category": task.category,

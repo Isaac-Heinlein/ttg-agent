@@ -207,7 +207,7 @@
       <div class="modal model-modal" role="dialog" aria-modal="true" aria-labelledby="modelModalTitle">
         <div class="modal-icon model-icon">M</div>
         <h3 id="modelModalTitle">切换模型</h3>
-        <p>当前模型：<strong id="currentModelLabel">deepseek-flash</strong>。模型名会随下一次请求使用，接口地址与密钥仍取自 <code>.env</code>。</p>
+        <p>当前模型：<strong id="currentModelLabel">deepseek-flash</strong>。列表项来自已配置 Key 的厂商（主模型取自 <code>.env</code>，备用厂商按环境变量自动发现），选择后同时切换模型名、接口地址与密钥；下方自定义名称只替换模型名，地址与密钥仍取自 <code>.env</code>。</p>
         <div class="model-options" id="modelOptions"></div>
         <label class="field-label" for="modelInput">自定义模型名称</label>
         <input class="field-input" id="modelInput" type="text" placeholder="例如 deepseek-flash" autocomplete="off" />
