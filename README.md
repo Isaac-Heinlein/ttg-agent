@@ -109,7 +109,9 @@ TUI 斜杠命令：`/tools`、`/thinking [low|high|max]`、`/compact`、`/clear`
 - **对比预实验**（5 个任务 × A/B/C 三组，只改 `max_turns`=0/1/8）：A 1/5、B 4/5、C 5/5；15 次运行、28 次模型请求、28896 tokens，估算费用约 ¥0.0355。
 - **备用模型矩阵**（同 5 个任务，C 组配置）：`qwen-plus` 3/5、`glm-4.6` 5/5、`kimi-k3` 5/5、`minimax-m4` 5/5（后两家经 OFOXAI 聚合接口实测）。
 - **首字延迟**（主模型，10 个短提示 × 3 次）：中位数 434 ms、平均 539 ms、P90 970 ms；全部低于 3 秒目标。
-- **未运行**：20 条功能用例的真实 API 复测、连续 20 轮稳定性、30 任务 × 3 组的 90 次全量实验。
+- **全量对比实验**（30 个任务 × A/B/C 三组，共 90 次，2026-12-19）：A 组 5/30（16.7%）、B 组 20/30（66.7%）、C 组 30/30（100%）；平均 token 387.4 / 1717.1 / 3798.5，平均耗时 1.52 / 1.54 / 1.85 s，估算费用约 ¥0.2274。
+- **连续 20 轮稳定性**（同一会话连续 20 个短任务）：20/20 以 `completed` 结束，耗时中位数 809 ms、平均 847 ms、最大 1514 ms，共 63560 tokens（约 ¥0.0665）。
+- **真实 API 功能复测**：Web `/api/chat` 完整 SSE 事件序列（session → thinking → tool_call → tool_result → message → done）、只读与工作区两种权限下的写文件行为、重开数据库后的同会话续跑、`/compact` 摘要替换——均已通过（2026-12-19）。
 
 结果 JSON 在 `experiments/results/`（不含任何密钥）：
 
@@ -118,6 +120,7 @@ uv run python experiments/run_experiments.py --list
 uv run python experiments/run_experiments.py --pre --budget-cny 0.5
 uv run python experiments/model_matrix.py --dry-run
 uv run python experiments/latency_probe.py --dry-run
+uv run python experiments/stability_probe.py --dry-run
 ```
 
 ## 项目结构

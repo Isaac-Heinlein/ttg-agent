@@ -1,0 +1,52 @@
+{
+  "started_at": "2026-12-19T16:21:27+08:00",
+  "web_sse": {
+    "ok": true,
+    "event_types": {
+      "session": 1,
+      "thinking": 15,
+      "tool_call": 1,
+      "tool_result": 1,
+      "message": 1,
+      "done": 1
+    },
+    "done_reason": "completed",
+    "answer_has_42": true,
+    "elapsed_ms": 954
+  },
+  "agent": {
+    "read_only": {
+      "done": "completed",
+      "tool_results": [
+        [
+          "file_write",
+          "denied"
+        ]
+      ],
+      "denied": true,
+      "file_exists": false
+    },
+    "workspace": {
+      "done": "completed",
+      "tool_results": [
+        [
+          "file_write",
+          "ok"
+        ]
+      ],
+      "file_exists": true,
+      "file_text": "hello"
+    },
+    "compact": {
+      "summary_len": 131,
+      "removed": 4,
+      "summary_preview": "【要点摘要】\n- 用户要求用 calculator 计算 11*11，并且只给出结果。\n- 工具调用：calculato"
+    },
+    "resume": {
+      "done": "completed",
+      "session_id": "c3e00114b943",
+      "messages_after": 9
+    }
+  },
+  "finished_at": "2026-12-19T16:21:34+08:00"
+}
